@@ -18,7 +18,6 @@ use crate::errors::YuError;
 use crate::models::BacktestInst;
 use li::tools::time::UnixTimeStamp;
 use polars::prelude::{DataFrame, IntoLazy, JoinArgs, JoinType, SortMultipleOptions, col, lit};
-use rust_decimal::dec;
 use rust_decimal::prelude::FromPrimitive;
 use std::collections::{HashMap, HashSet};
 use yue::models::{Decimal, HistoryInterval};
@@ -499,6 +498,7 @@ impl ReturnCalculateTrait for BatchCalculateReturn {
 mod tests {
     use super::*;
     use crate::models::BacktestInstTrait;
+    use rust_decimal::dec;
 
     struct TestInstrument {
         min_trade_size: Decimal,
