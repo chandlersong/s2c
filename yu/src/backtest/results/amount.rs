@@ -1,7 +1,52 @@
 use crate::backtest::results::models::{BacktestPosition, OrderInfo, OrderReason, PNL, PositionTarget, ReadyPosChg};
 use crate::errors::YuError;
 use crate::models::BacktestInst;
+use std::sync::Arc;
 use yue::models::Decimal;
+
+/// 按 instrument 和 tick 计算仓位变化与盈亏。
+///
+/// 上层调用方依赖此 trait 后，可以在单元测试中使用 `MockOneTickAmountCalculatorTrait` 替代实际计算。
+#[cfg_attr(any(test, feature = "mockable"), mockall::automock)]
+pub trait OneTickAmountCalculatorTrait {
+    /// 计算一个 instrument 在一个 tick 中的仓位变化及收益。
+    fn one_instrument_one_tick(
+        &self,
+        target: &PositionTarget,
+        position: &BacktestPosition,
+        instruments: &BacktestInst,
+    ) -> Result<ReadyPosChg, YuError>;
+}
+
+pub type OneTickAmountCalculator = Arc<dyn OneTickAmountCalculatorTrait + Send + Sync>;
+
+pub fn new_one_tick_amount_calculator(c_rate: Decimal) -> OneTickAmountCalculator {
+    Arc::new(AmountCalculator::new(c_rate))
+}
+
+/// 使用固定手续费率执行仓位变化与盈亏计算。
+pub struct AmountCalculator {
+    /// 此计算器实例使用的手续费率。
+    pub c_rate: Decimal,
+}
+
+impl AmountCalculator {
+    /// 创建手续费率固定为 `c_rate` 的计算器。
+    pub fn new(c_rate: Decimal) -> Self {
+        Self { c_rate }
+    }
+}
+
+impl OneTickAmountCalculatorTrait for AmountCalculator {
+    fn one_instrument_one_tick(
+        &self,
+        target: &PositionTarget,
+        position: &BacktestPosition,
+        instruments: &BacktestInst,
+    ) -> Result<ReadyPosChg, YuError> {
+        calculate_one_instrument_one_tick(target, position, instruments, self.c_rate)
+    }
+}
 
 ///
 /// 计算一个instrument在一个tick中因为仓位变化，而产生的收益和order。
@@ -54,7 +99,8 @@ use yue::models::Decimal;
 /// 1. 这个方法暂时先以函数方式保留，而不是改成trait。以后想明白的时候再重构
 ///     - 主要是因为想要降低复杂度。否则就是trait，套trait，太复杂了。而且以后还要重构
 /// 2. 像c_rate，这种交易的常数，改成一个类。以后重构的重构的时候考虑吧。
-pub fn one_instrument_one_tick(
+/// 当前调用入口已使用 `AmountCalculator` 持有手续费率；本函数仅实现具体计算。
+fn calculate_one_instrument_one_tick(
     target: &PositionTarget,
     position: &BacktestPosition,
     instruments: &BacktestInst,
@@ -224,7 +270,9 @@ mod tests {
         };
         let instrument = instrument(Decimal::from(5), dec!(0.1));
 
-        let result = one_instrument_one_tick(&target, &position, &instrument, dec!(0.001)).unwrap();
+        let result = AmountCalculator::new(dec!(0.001))
+            .one_instrument_one_tick(&target, &position, &instrument)
+            .unwrap();
 
         assert_eq!(result.order_info.order_amount, Decimal::from(10));
         assert_eq!(result.order_info.entry_price, Decimal::from(110));
@@ -256,7 +304,9 @@ mod tests {
         };
         let instrument = instrument(Decimal::from(5), dec!(0.1));
 
-        let result = one_instrument_one_tick(&target, &position, &instrument, dec!(0.001)).unwrap();
+        let result = AmountCalculator::new(dec!(0.001))
+            .one_instrument_one_tick(&target, &position, &instrument)
+            .unwrap();
 
         assert_eq!(result.order_info.order_amount, Decimal::ZERO);
         assert_eq!(result.pnl.realized_pnl, Decimal::ZERO);
@@ -282,7 +332,9 @@ mod tests {
         };
         let instrument = instrument(Decimal::from(5), dec!(0.1));
 
-        let result = one_instrument_one_tick(&target, &position, &instrument, dec!(0.001)).unwrap();
+        let result = AmountCalculator::new(dec!(0.001))
+            .one_instrument_one_tick(&target, &position, &instrument)
+            .unwrap();
 
         assert_eq!(result.order_info.order_amount, Decimal::ONE);
         assert_eq!(result.order_info.entry_price, Decimal::from(110));
@@ -308,7 +360,9 @@ mod tests {
         };
         let instrument = instrument(Decimal::from(5), dec!(0.1));
 
-        let result = one_instrument_one_tick(&target, &position, &instrument, dec!(0.001)).unwrap();
+        let result = AmountCalculator::new(dec!(0.001))
+            .one_instrument_one_tick(&target, &position, &instrument)
+            .unwrap();
 
         assert_eq!(result.order_info.order_amount, Decimal::from(-2));
         assert_eq!(result.order_info.entry_price, Decimal::from(100));
@@ -337,7 +391,9 @@ mod tests {
         };
         let instrument = instrument(Decimal::from(5), dec!(0.001));
 
-        let result = one_instrument_one_tick(&target, &position, &instrument, dec!(0.001)).unwrap();
+        let result = AmountCalculator::new(dec!(0.001))
+            .one_instrument_one_tick(&target, &position, &instrument)
+            .unwrap();
 
         assert_eq!(result.order_info.order_amount, Decimal::ZERO);
         assert_eq!(result.pnl.commission, Decimal::ZERO);
@@ -366,7 +422,9 @@ mod tests {
         let instrument = instrument(Decimal::from(5), dec!(0.1));
 
         // 按目标仓位差计算本次反手订单及其 PNL。
-        let result = one_instrument_one_tick(&target, &position, &instrument, dec!(0.001)).unwrap();
+        let result = AmountCalculator::new(dec!(0.001))
+            .one_instrument_one_tick(&target, &position, &instrument)
+            .unwrap();
 
         assert_eq!(result.order_info.order_amount, Decimal::from(5));
         assert_eq!(result.pnl.realized_pnl, Decimal::from(-20));
@@ -397,7 +455,9 @@ mod tests {
         let instrument = instrument(Decimal::from(5), dec!(0.1));
 
         // 按负目标数量开空并计算成交后的 PNL。
-        let result = one_instrument_one_tick(&target, &position, &instrument, dec!(0.001)).unwrap();
+        let result = AmountCalculator::new(dec!(0.001))
+            .one_instrument_one_tick(&target, &position, &instrument)
+            .unwrap();
 
         assert_eq!(result.order_info.order_amount, Decimal::from(-3));
         assert_eq!(result.pnl.realized_pnl, Decimal::ZERO);
