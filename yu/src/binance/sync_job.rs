@@ -187,8 +187,13 @@ pub async fn start_binance_sync_server_job(app_config: &AppConfig, history_tx: m
     history_service.initial_history_data(Some(start_initial_ms)).await?;
     info!("started initial Binance Swap kline history data");
     swap_history_service.initial_history_data(Some(start_initial_ms)).await?;
-    info!("start initial Binance Swap funding rate history data");
-    funding_rate_history_service.initial_history_data(Some(start_initial_ms)).await?;
+
+    tokio::spawn(async move {
+        info!("start initial Binance Swap funding rate history data");
+        if let Err(error) = funding_rate_history_service.initial_history_data(Some(start_initial_ms)).await {
+            error!("failed to initial Binance Swap funding rate history: {}", error);
+        }
+    });
     info!("started initial Binance Option Kline history data");
     option_kline_history_service.initial_history_data(Some(start_initial_ms)).await?;
     info!("started checking Binance Spot kline history data");
