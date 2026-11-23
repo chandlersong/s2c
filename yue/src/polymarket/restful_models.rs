@@ -248,7 +248,7 @@ pub struct Market {
     pub maker_rebates_fee_share_bps: Option<i64>,
     pub manual_activation: Option<bool>,
     pub market_group: Option<i64>,
-    pub market_maker_address: String,
+    pub market_maker_address: Option<String>,
     pub market_metadata: Option<Value>,
     pub market_type: Option<String>,
 
@@ -634,7 +634,7 @@ mod tests {
             "id": "m1",
             "conditionId": "c1",
             "slug":"mm",
-            "marketMakerAddress": "addr",
+            // "marketMakerAddress": "addr",
             "endDate": "2026-04-27T04:02:44.780078Z",
             "startDate": "2026-04-27T03:00:00Z"
         });

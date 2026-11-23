@@ -57,6 +57,9 @@ use std::sync::Arc;
 
 ///
 /// 作为一个总协调的地方，这里偏向一个placeholder的地方。
+/// 回测有两种模式。
+/// 向量模式，是一个数组，calculate会被调用一次。回报在这里来组合
+/// 序列模式，是一次一次的调用calculate，由外围来整合成完整的回报。
 ///
 #[async_trait]
 pub trait EngineTrait {
@@ -70,24 +73,12 @@ pub trait EngineTrait {
 
 ///
 /// 做为回测的核心trait，主要是为了一个placeholder
-///
-/// 主要是为了计算回撤的回报。因为本质是根据仓位信息和市场信息，计算出回报。然后根据回报计算出回撤。
-/// 无论是向量模式还是序列模式，都是一样的。
-/// 向量模式，是一个数组，calculate会被调用一次。回报在这里来组合
-/// 序列模式，是一次一次的调用calculate，由外围来整合成完整的回报。
+/// 其实这个还是有点挺鸡肋的。因为种计算方式的参数很难统一。
+/// 但是在感觉上需要一个标志位。所以也就这么放着吧。
 ///
 ///
-/// ## 规则
-/// 1. 所有的回测的参数，做为struct的属性放入。这样做，是为了方便后续的调度。
 ///
-///
-pub trait ReturnCalculateTrait {
-    type Position<'p>: Clone + Send;
-    type Market<'m>: Clone + Send;
-    type Result: Clone + Send;
-
-    fn calculate<'p>(&self, position_data: Self::Position<'p>, market_data: Self::Market<'p>) -> Result<Self::Result, YuError>;
-}
+pub trait ReturnCalculateTrait {}
 
 ///
 /// 这里为了迎合策略的两种方式。所以来说，做了这种处理。

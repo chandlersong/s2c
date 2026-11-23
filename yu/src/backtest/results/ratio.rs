@@ -210,15 +210,7 @@ impl SequenceCalculateReturn {
     }
 }
 
-impl ReturnCalculateTrait for SequenceCalculateReturn {
-    type Position<'p> = SequencePosition<'p>;
-    type Market<'p> = &'p DataFrame;
-    type Result = TickBacktestResult;
-
-    fn calculate<'p>(&self, position_data: Self::Position<'p>, market_data: Self::Market<'p>) -> Result<Self::Result, YuError> {
-        todo!()
-    }
-}
+impl ReturnCalculateTrait for SequenceCalculateReturn {}
 
 pub struct BatchCalculateReturn {
     position_state: HashMap<u64, BacktestPosition>, // inst_id -> position
@@ -228,43 +220,4 @@ pub struct BatchCalculateReturn {
 
 impl BatchCalculateReturn {}
 
-impl ReturnCalculateTrait for BatchCalculateReturn {
-    type Position<'p> = DataFrame;
-    type Market<'p> = DataFrame;
-    type Result = BacktestResult;
-
-    /// # 参数
-    /// ## position_data:
-    /// DataFrame, 包含了每个时间点的仓位信息，包含了timestamp, inst_id, position_ratio, direction等字段
-    /// 1. timestamp应该是连续的。也就是说在max和min之间的每个时间点都应该有数据，因为同一时间，inst_id个数不一定，所以不能确定。
-    /// 2. position_ratio是仓位占总资金的比例，可能为负，direction是方向，1表示多头，-1表示空头
-    /// ## market_data: DataFrame, 包含了每个时间点的市场信息，inst_id, price等字段
-    /// 标准的K线的数据。必须有window_end和close两个字段,时间戳是以window_end为准
-    ///
-    /// # 需求
-    /// 简单的来说，
-    /// 1. 账户变化。
-    ///     - 余额变化
-    ///     - 收益变化
-    ///     - 换手率
-    /// 2. 有多少笔交易。
-    ///
-    /// # 设计
-    ///
-    /// ## struct维护
-    /// 1. 账户信息。记录需要变化的内容
-    /// 2. instrument的基础信息，比如最小交易单位，最小变动价格等
-    ///
-    /// ## 方法
-    /// 1. 分组position_data的tick，然后在market_data中找到对应的价格，计算账户变化和交易信息
-    /// 2. 每个instrument+tick单独计算，然后汇总。
-    ///
-    ///
-    fn calculate<'p>(&self, position_data: Self::Position<'p>, market_data: Self::Market<'p>) -> Result<Self::Result, YuError> {
-        match_position_market_data(&position_data, &market_data, &self.tick_interval, |_| Ok(()))?;
-        Ok(BacktestResult {
-            account_history: vec![],
-            order_infos: vec![],
-        })
-    }
-}
+impl ReturnCalculateTrait for BatchCalculateReturn {}

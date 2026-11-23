@@ -27,7 +27,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::executor::block_on;
 use li::tools::time::UnixTimeStamp;
-use log::{debug, error, warn};
+use log::{debug, error, trace, warn};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -785,7 +785,7 @@ impl ClientHistoryServiceTrait for BinanceSwapKlineClientHistoryService {
         }
 
         let Some(local_instrument) = find_local_instrument(&self.repository, &self.inst_cache, history_entry.inst_id).await? else {
-            debug!("local Binance instrument {} not found; skipping history", history_entry.inst_id);
+            trace!("local Binance instrument {} not found; skipping history", history_entry.inst_id);
             return Ok(());
         };
         let local_inst_id = local_instrument.id;
@@ -1164,7 +1164,7 @@ impl ClientHistoryServiceTrait for BinanceSpotTradeClientHistoryService {
         }
 
         let Some(local_instrument) = find_local_instrument(&self.repository, &self.inst_cache, history_entry.inst_id).await? else {
-            debug!("local Binance instrument {} not found; skipping trade history", history_entry.inst_id);
+            trace!("local Binance instrument {} not found; skipping trade history", history_entry.inst_id);
             return Ok(());
         };
         let local_inst_id = local_instrument.id;
