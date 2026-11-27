@@ -1,50 +1,65 @@
-# S2C AI Agent 执行指南
+# 项目规范
 
-## 1) 架构边界（必须按 Cargo 分层）
-- `li/`（基础设施层）：通知、RocksDB、AWS、Actix 定时任务与 WebSocket 客户端能力（见 `li/src/lib.rs`）。
-- `yue/`（交易所层）：币安 REST/WebSocket、模型转换、HTTP 客户端（见 `yue/src/lib.rs`）。
-- `yu/`（应用层）：配置、调度、数据完整性、DuckDB、Arrow Flight 服务（见 `yu/src/lib.rs`）。
-- 依赖方向固定：`yu -> yue -> li`，且 `yu -> li` 允许；禁止反向依赖（见各 crate `Cargo.toml`）。
+## 1. 项目结构（`*.rs`）
 
-## 2) 关键数据流（以 `yu_datacenter` 为主）
-- 入口：`yu/src/bin/yu_datacenter.rs`。
-- 启动顺序：读取配置 `get_config()` -> 初始化日志 `setup_logger()` -> 初始化 HTTP 客户端代理 `init_http_client()` -> `start_bn_jobs()`。
-- `start_bn_jobs()`（`yu/src/binance/jobs.rs`）会：
-  1. 初始化/刷新 Binance Dashboard，并注册 `0 01 * * * *` 定时刷新；
-  2. 创建 DuckDB 表 `initial_tables(None)`；
-  3. 启动 Spot/Swap Kline WebSocket，并执行历史 Kline 回补 `initial_kline(...)`；
-  4. 同步 Funding Rate：`start_sync_funding_rate(...)`；
-  5. 启动数据完整性定时修复任务：`start_data_integrity_jobs(...)`。
-- 默认入口当前**不启动** `start_monitor_account()` 和 `start_spot_websocket_stream_job()`；这两条链路保留在 `yu/src/binance/jobs.rs` 中按需接线。
-- 服务输出：启动 Arrow Flight 服务 `0.0.0.0:8815`（`yu_datacenter.rs`），并注册 `0 08 * * * *` 数据清理任务；收到 Ctrl+C 后通过 `System::current().stop()` 优雅退出。
-- `yu_mcp` 入口：`yu/src/bin/yu_mcp.rs`，启动顺序为 `get_config()` -> `setup_logger()` -> `init_http_client()` -> `SseServer::serve("127.0.0.1:8000")`；当前直接挂载 `yu/src/binance/bn_mcp.rs` 的 `BinanceSpot::new`，默认 MCP tool 只有 `price_change_24h`。
+- `li`：主要负责纯技术的基础事务，供其他模块使用（如通知、数据库访问等纯技术代码）。
+- `yue`：主要负责与交易所的通信及转换成标准数据格式，供其他模块使用。
+- `yu`：回测、实盘、数据处理等用户交互的主要模块。
 
-## 3) 构建 / 测试 / 运行命令
-- 全量测试（CI 同款）：`cargo test --all-features`（见 `.github/workflows/dev.yml`）。
-- 工作区编译：`cargo build --workspace`。
-- 运行数据中心：`cargo run -p yu --bin yu_datacenter`。
-- 运行 MCP 服务：`cargo run -p yu --bin yu_mcp`（默认 `127.0.0.1:8000`）。
-- 运行示例：
-  - `cargo run -p yu --example duckdb_example`
-  - `cargo run -p yu --example data_integrity_example`
-  - `cargo run -p yu --example bn_spot_stream_example`
-  - `cargo run -p yue --example bn_restful_examples`
-  - `cargo run -p yue --example order_book_example`
-- CI 容器调试参考：`make test_build_in_docker`（进入 `chandlersong/rust_ci:1.89-slim-bookworm` 容器 shell；当前与 `.github/workflows/dev.yml` 使用的 `1.93-slim-bookworm` 不一致）。
+## 2. 实现代码
 
-## 4) 项目特有约定（可直接检查）
-- 配置文件：默认 `config.toml`，可用 `CONFIG_PATH` 覆盖（`yu/src/config.rs`）。
-- 环境变量覆盖：支持 `YU_` 前缀，且用下划线映射嵌套键（如 `YU_PROXYURL`、`YU_DATABASE_PATH`，见 `config::Environment::with_prefix("YU").separator("_")`）。
-- DuckDB：`database.path` 未配置时退回内存库；仓库内现成样例见 `local_config/yu_datacenter.yaml`，默认落库示例路径是 `testdata/mingyu/mcp.db`（`yu/src/duck_db.rs`）。
-- 数据完整性默认值：`periodic_check_interval_cron = "0 6,36 * * * * *"`，`repair_backoff.max_retries = 3`（`yu/src/config.rs`）。
-- 交易对必须大写（如 `BTCUSDT`，见 `.github/copilot-instructions.md` 与 `local_config/yu_datacenter.yaml`）。
-- 金融数值优先 `rust_decimal`，避免 `f64`（workspace 依赖统一声明）。
+### Decimal 数值字面量
 
-## 5) 跨组件集成方式（推荐复用）
-- 市场数据 WebSocket 核心抽象为 `li/src/websocket/connection.rs`：`WebSocketConnection` / `WebSocketInterface` / `MessageHandlerTrait`（Tokio 模式）；`yu/src/binance/websocket_service.rs` 的 `KlineSubscribeService` 仅为 yu 侧示例编排。
-- 业务处理优先实现 `MessageHandlerTrait`（如 `SpotKlineSaver`、`SwapKlineSaver`）；`WebSocketConnection` 在读取 `WsMessage::Text/Binary` 后分别调用 `M::from_text` / `M::from_binary`，再交给 handler。
-- 连接控制统一通过 `WebSocketInterface::command_sender()` 发送 `CommandMessage`：常用 `CommandMessage::Connection(ConnectionAction::Close)`（符号变更时先建新连再关旧连）。
-- `WebSocketEvent` 仅用于连接态广播：`Connected` / `Disconnected` / `Reconnecting` / `Error`；不承载逐条行情消息。
-- `start_spot_websocket_stream_job()` + `li/src/websocket/client.rs` 属于旧的 Actix 订阅式链路（`client.rs` 已 `#[deprecated]`），仅兼容参考，不作为新默认模板。
-- 账户监听链路参考：`yu/src/binance/jobs.rs` 中 `start_monitor_account()`；普通账户走 `SpotAccountActor` + `ListenKeyClient::swap(...)`，统一账户走 `ListenKeyClient::portfolio(...)`。
-- 新增交易所接入时，优先在 `yue/` 做协议适配，在 `yu/` 做调度与落库，`li/` 仅放通用能力。
+1. 带小数位的 Decimal 常量导入 `use rust_decimal::dec;` 并使用 `dec!` 宏，按人可读的小数形式书写（例如 `dec!(0.001)`）。
+2. 不要用 `Decimal::new(1, 3)` 表示 `0.001`；整数 Decimal 可使用 `Decimal::from(5)`。
+
+### 防御性编程
+
+1. 只对 transaction 类数据做校验，静态数据不用做校验。
+   - 价格、funding rate 和各类指标数据属于 transaction 类。
+   - instrument 属于静态数据类，只有在修改 instrument 时才需要做校验。
+
+### 代码注释
+
+1. 单个方法超过 30 行必须加入注释：
+   - 将函数划分为功能块，为每个功能块加入注释说明具体工作原理和逻辑。
+   - 每个功能块原则上保持在 10 行以内。
+2. 人类修改或添加的注释不允许做任何改动（哪怕明显错误，只能提示）；如确有必要，新注释加在人类注释之后。
+3. 每一个新增变量，都要在其声明处和方法头部写注释说明用途。
+
+## 3. 单元测试
+
+1. 单元测试必须对应具体方法，而不是整个流程：
+   - 整个流程的测试只包含正常流程和常见异常流程，或放在 `examples/` 代码中。
+   - 用户提出对某个方法做 UT 时，应保证尽量高的测试覆盖率。
+2. 所有单元测试和 `example` 代码必须加入注释，说明：
+   - 测试的目的
+   - 准备的数据
+   - 初始条件、过程和预期输出
+3. 开发单元测试必须遵循以下流程：
+   - 先根据主流程写一个非常简单的单元测试（包含数据准备、调用方法、预期结果），不允许多写；在回答中列出其余需要测试的流程。
+   - 等待用户修改和确认。
+   - 分析用户修改的测试内容与意图；**不允许改动用户的测试内容**，后续新增测试必须按用户思路编写。
+4. 位置与分组：
+   - 单元测试必须放在被测方法或 `struct` 的末尾（若为独立测试 `mod` 则放在文件最后）。
+   - 相同方法或 `struct` 的单元测试必须放在一起，按被测方法或 `struct` 分组，不要分散在多个位置。
+5. Mock 方式：
+   - 属性、参数能用 `mockall` 时使用 `mockall`。
+   - RESTful 调用测试使用 `wiremock`（参考 `yue/src/binance/bn_restful_commands.rs`）。
+   - 数据库（主要是 repository）单元测试：DuckDB 使用 `create_memory_db_provider` 创建内存数据库（参考 `yu/src/binance/duckdb_repository.rs`）；其余无法创建内存数据库的测试直接跳过。
+
+## 4. 文档规范（`docs/**/*.md`）
+
+- 所有文档必须在仓库 `docs/` 目录下，按功能分文件夹，且**必须由用户确认，不能自动生成**。
+- 文件后缀约定：
+  - 需求文档：`功能.requirements.md`（必须包含：概述、功能需求、非功能需求、约束条件、接受标准）。
+  - 设计文档：`功能.design.md`（一个需求文档可对应多个设计文档；按顺序包含：实现的功能、所有的技术、流程图（包含数据流向）、风险点、设计的模块和组件、备选方案、可能的扩展）。
+  - 任务文档（别名：开发计划、开发任务）：位于 `docs/tasks/` 下的 `功能.tasks.md`（必须包含：新建的文件和改动的文件及其目录、主要的任务和里程碑）。任务格式：
+    ```markdown
+    - [ ] 任务1：具体做什么
+      - [ ] 任务1.1: 具体做什么
+      - [ ] 任务1.2: 具体做什么
+    ```
+  - 说明文档：`功能.instructions.md`（仅当需要指导用户完成某些操作时编写；必须包含：需要数据和人员、具体操作过程、预期结果）。
+
+
