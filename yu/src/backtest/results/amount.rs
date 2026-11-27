@@ -1,21 +1,37 @@
-use crate::backtest::results::models::{BacktestPosition, OrderInfo, OrderReason, PNL, PositionTarget, ReadyPosChg};
+use crate::backtest::results::models::{
+    AccountSnapshot, BacktestPosition, OrderInfo, OrderReason, PNL, PositionTarget, ReadyPosChg, TickBacktestResult, TimestampPositionTarget,
+};
 use crate::errors::YuError;
 use crate::models::BacktestInst;
+use li::tools::time::UnixTimeStamp;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use yue::models::Decimal;
 
-/// 按 instrument 和 tick 计算仓位变化与盈亏。
+/// 按 instrument 或 account 和 tick 计算仓位变化与盈亏。
 ///
 /// 上层调用方依赖此 trait 后，可以在单元测试中使用 `MockOneTickAmountCalculatorTrait` 替代实际计算。
 #[cfg_attr(any(test, feature = "mockable"), mockall::automock)]
 pub trait OneTickAmountCalculatorTrait {
-    /// 计算一个 instrument 在一个 tick 中的仓位变化及收益。
+    /// 计算一个 instrument 在一个 tick 中的订单成交与已实现盈亏。
     fn one_instrument_one_tick(
         &self,
         target: &PositionTarget,
         position: &BacktestPosition,
         instruments: &BacktestInst,
     ) -> Result<ReadyPosChg, YuError>;
+
+    /// 计算一个 account 在一个 tick 中的新持仓、账户快照与订单列表。
+    ///
+    /// 采用期末结算模型：`targets.timestamp` 时刻产生信号、下一周期按 `trade_price` 成交、
+    /// 持有至 `targets.next_timestamp` 按 `next_close` 结算并输出 `timestamp = targets.next_timestamp` 的 `AccountSnapshot`。
+    /// 详细时间轴语义及回测末尾/实盘接入注意事项见 `calculate_one_tick` 文档注释。
+    fn one_tick(
+        &self,
+        targets: &TimestampPositionTarget,
+        account: &AccountSnapshot,
+        instruments: &HashMap<u64, BacktestInst>,
+    ) -> Result<TickBacktestResult, YuError>;
 }
 
 pub type OneTickAmountCalculator = Arc<dyn OneTickAmountCalculatorTrait + Send + Sync>;
@@ -45,6 +61,15 @@ impl OneTickAmountCalculatorTrait for AmountCalculator {
         instruments: &BacktestInst,
     ) -> Result<ReadyPosChg, YuError> {
         calculate_one_instrument_one_tick(target, position, instruments, self.c_rate)
+    }
+
+    fn one_tick(
+        &self,
+        targets: &TimestampPositionTarget,
+        account: &AccountSnapshot,
+        instruments: &HashMap<u64, BacktestInst>,
+    ) -> Result<TickBacktestResult, YuError> {
+        calculate_one_tick(targets, account, instruments, self.c_rate)
     }
 }
 
@@ -100,6 +125,8 @@ impl OneTickAmountCalculatorTrait for AmountCalculator {
 ///     - 主要是因为想要降低复杂度。否则就是trait，套trait，太复杂了。而且以后还要重构
 /// 2. 像c_rate，这种交易的常数，改成一个类。以后重构的重构的时候考虑吧。
 /// 当前调用入口已使用 `AmountCalculator` 持有手续费率；本函数仅实现具体计算。
+/// 3. 职责边界（已重构）：本函数仅负责单标的成交与已实现结算（`order_amount`、`trade_price`、`realized_pnl`、`commission`），
+///    不再计算 `new_position`、`new_entry_price`、`unrealized_pnl`、`funding_fee` 与 `hold_value`（统一由 `calculate_one_account_one_tick` 计算）。
 fn calculate_one_instrument_one_tick(
     target: &PositionTarget,
     position: &BacktestPosition,
@@ -131,9 +158,9 @@ fn calculate_one_instrument_one_tick(
         _ => (-position.position, target.close, OrderReason::PositionChange),
     };
 
-    // 按实际成交价计算订单金额，用于计算手续费。
+    // 按实际成交价计算订单金额与手续费，并保存交易前仓位用于计算平仓盈亏。
     let order_value = order_amount.abs() * trade_price;
-    // 保存交易前仓位，用于计算平仓盈亏。
+    let commission = order_value * c_rate;
     let current_position = position.position;
 
     // 只有反向订单会平掉已有仓位；开仓和同向加仓不产生已实现仓位。
@@ -150,47 +177,211 @@ fn calculate_one_instrument_one_tick(
     };
     // 已实现盈亏仅使用本次被平掉的数量。
     let realized_pnl = realized_position * (trade_price - position.entry_price) * position_direction;
-    // 交易后仓位数量等于旧仓位加本次订单量。
+
+    Ok(ReadyPosChg {
+        pnl: PNL { realized_pnl, commission },
+        order_info: OrderInfo {
+            inst_id: target.inst_id,
+            order_amount,
+            realized_pnl,
+            // OrderInfo描述本次成交，不承载账户持仓的加权入场价。
+            entry_price: trade_price,
+            order_reason,
+        },
+    })
+}
+
+/// 根据上一 tick 持仓和本次订单成交，计算更新后的持仓数量与加权入场均价。
+///
+/// # 参数与中间值
+/// - `position`: 交易前持仓数量与入场均价。
+/// - `order_amount`: 本次成交订单数量（正买负卖）。
+/// - `trade_price`: 本次成交价格。
+/// - `current_position`: 交易前持仓数量。
+/// - `new_position`: 交易后持仓数量（旧持仓加本次成交量）。
+/// - `new_entry_price`: 交易后持仓均价（清零归零、同向加权、反手取成交价、减仓保留原均价）。
+fn update_position(position: &BacktestPosition, order_amount: Decimal, trade_price: Decimal) -> BacktestPosition {
+    // 无成交时直接返回原持仓，避免不必要的除法精度扰动。
+    if order_amount.is_zero() {
+        return position.clone();
+    }
+
+    // 计算交易后的新持仓数量，并按开仓/加仓/减仓/反手/清仓规则更新持仓均价。
+    let current_position = position.position;
     let new_position = current_position + order_amount;
-
-    // 当前周期资金费按本 tick 调整后的仓位和当前 close 计算，不预提下一周期费用。
-    let funding_fee = target.funding_fee.map_or(Decimal::ZERO, |rate| -new_position * target.close * rate);
-
-    // 加仓按数量加权；减仓保留旧均价；完全反手时新仓均价从成交价开始。
     let new_entry_price = if new_position.is_zero() {
         Decimal::ZERO
-    } else if realized_position.is_zero() {
+    } else if order_amount * current_position >= Decimal::ZERO {
         (current_position * position.entry_price + order_amount * trade_price) / new_position
     } else if order_amount.abs() >= current_position.abs() {
         trade_price
     } else {
         position.entry_price
     };
-    // 按当前周期收盘价计算未实现盈亏和持仓价值。
-    let unrealized_pnl = (target.close - new_entry_price) * new_position;
 
-    // 持仓价值按当前收盘价计算多空总敞口。
-    let hold_value = new_position.abs() * target.close;
-    // 手续费和成交金额均按本次实际成交价计算。
-    let commission = order_value * c_rate;
+    BacktestPosition {
+        position: new_position,
+        entry_price: new_entry_price,
+    }
+}
 
-    Ok(ReadyPosChg {
-        pnl: PNL {
-            realized_pnl,
-            unrealized_pnl,
-            funding_fee,
-            commission,
-            hold_value,
+///
+/// 计算一个 account 在一个 tick 中所有目标 instrument 的持仓更新、收益汇总，并生成新的 `AccountSnapshot` 和 `OrderInfo` 列表。
+/// - 复用 `calculate_one_instrument_one_tick` 计算单笔订单成交与已实现结算，并在本函数内统一更新持仓及盯市指标。
+///
+/// # 数据计算
+/// 1. 校验 `targets.value` 无重复 `inst_id`，且上一 tick `account.positions` 中的活跃持仓均在本 tick 中结算。
+/// 2. 对每个 `PositionTarget` 调用 `calculate_one_instrument_one_tick` 得到成交量、成交价、`realized_pnl` 与 `commission`。
+/// 3. 调用 `update_position` 更新持仓与均价；持仓归零则不写入新快照，非零则写入 `new_positions`。
+/// 4. 空仓（含下架强平清零）时 `funding_fee`、`unrealized_pnl` 与 `hold_value` 为 `0`；否则以 `mark_price`（`target.next_close`）计算这三项。
+/// 5. `wallet_balance` = 上一 tick `wallet_balance` + `total_realized_pnl` + `total_funding_fee` - `total_commission`。
+/// 6. `margin_balance` = `wallet_balance` + `total_unrealized_pnl`。
+/// 7. `leverage` = 直接记录外部传入的目标输入杠杆 `targets.leverage`。
+/// 8. `margin_ratio` = `total_hold_value > 0` 时为 `Some(margin_balance / total_hold_value)`，空仓时为 `None`。
+/// 9. `trade_value` = 本 tick 成交总额 `total_trade_value`（不跨 tick 累加，周度/月度换手率由外层按固定时间窗口汇总）。
+/// 10. `AccountSnapshot.timestamp` 取 `targets.next_timestamp`（即 `next_close` 对应的期末结算时刻）。
+///
+/// # 时间轴语义与设计说明
+/// - **期末结算时间轴**：一次 `one_tick` 覆盖“`t`（`targets.timestamp`）收盘产生信号 → 下一周期按 `trade_price` 成交调仓 →
+///   持有至 `t + Δt`（`targets.next_timestamp`）收盘按 `next_close` 盯市并结算该周期 `funding_fee`”。
+///   因此 `AccountSnapshot.timestamp` 记为 `targets.next_timestamp`，保证快照时间、盯市价与资金费对齐，
+///   并可直接作为下一周期 `t + Δt` 计算目标仓位（`position_ratio -> position_target`）和风控检查的净值基准。
+/// - **为何不用 `close` 或 `trade_price` 盯市**：
+///   - 用当前 `close` 盯市会产生“用成交前价格给成交后持仓估值”的时间轴错位；
+///   - 直接改成用成交瞬间的 `trade_price` 盯市会导致新开仓浮盈恒为 `0`，丢失 `(t, t + Δt]` 周期内的涨跌与爆仓风险，
+///     还会使下一周期算目标仓位时拿到滞后 1 周期的 `margin_balance` 而算错，且与期末结算的 `funding_fee` 时间点不一致。
+/// - **回测末尾与实盘接入说明（不影响 `one_tick` 实现）**：
+///   - **回测末尾**：最后一个缺少下一根 K 线（`trade_price` / `next_close` 为 `None`）的时间点不要送入 `one_tick`，
+///     否则会触发下架强平逻辑误平全仓并多扣手续费；前一个周期结算产出的快照（`timestamp = next_timestamp`）
+///     已完整覆盖截至最后收盘时刻的账户状态。
+///   - **实盘接入**：实盘时无需修改 `one_tick` 实现——实盘账户状态以交易所为准（或仅对已收盘完整周期跑影子账本并忽略未收盘的最后一个快照）；
+///     当前时刻待发送给交易所的 `order_amount`，后续可单独复用下单量舍入与最小名义金额过滤逻辑，
+///     或用当前 `close` 临时占位算出 `order_infos` 后废弃该次 `AccountSnapshot`，切勿传 `next_close = None` 导致误触发强平。
+///
+/// # 参数与中间值
+/// - `targets`: 本 tick 的信号时间戳、期末结算时间戳、目标输入杠杆及所有目标仓位列表。
+/// - `account`: 上一 tick 的账户快照（含上一 tick 的活跃持仓 `positions`）。
+/// - `instruments`: 合约基础信息映射。
+/// - `c_rate`: 本次成交的手续费率。
+/// - `target_inst_ids`: 本 tick 目标列表中的所有 `inst_id` 集合，用于防重与漏传校验。
+/// - `timestamp`: 本 tick 的期末结算时间戳 `targets.next_timestamp`。
+/// - `total_realized_pnl` / `total_unrealized_pnl` / `total_funding_fee` / `total_commission`: 本 tick 各项盈亏与费用之和。
+/// - `total_hold_value` / `total_trade_value`: 本 tick 持仓名义价值与成交金额之和。
+/// - `order_infos`: 本 tick 汇总后的全部订单信息列表。
+/// - `new_positions`: 本 tick 结算后的非零活跃持仓映射。
+/// - `default_position`: 某合约当前无持仓时使用的零仓位默认值。
+/// - `instrument` / `position` / `ready`: 当前遍历的目标合约规则、交易前持仓与单合约成交结果。
+/// - `order_amount` / `trade_price`: 本次订单数量与成交价。
+/// - `updated_position`: 当前标的更新后的持仓数量与入场均价。
+/// - `mark_price`: 活跃持仓盯市基准价（取下一周期收盘价 `target.next_close`）。
+/// - `funding_fee` / `unrealized_pnl` / `hold_value` / `trade_value`: 当前标的资金费、未实现盈亏、持仓价值与成交金额。
+/// - `wallet_balance` / `margin_balance` / `leverage` / `margin_ratio` / `trade_value`: 本 tick 结算后的账户快照指标。
+fn calculate_one_tick(
+    targets: &TimestampPositionTarget,
+    account: &AccountSnapshot,
+    instruments: &HashMap<u64, BacktestInst>,
+    c_rate: Decimal,
+) -> Result<TickBacktestResult, YuError> {
+    // 校验目标列表中没有重复标的，且上一 tick 的所有活跃持仓都在本 tick 目标中得到处理。
+    let mut target_inst_ids = HashSet::with_capacity(targets.value.len());
+    for target in &targets.value {
+        if !target_inst_ids.insert(target.inst_id) {
+            return Err(YuError::DataError(format!("duplicate target inst_id {}", target.inst_id)));
+        }
+    }
+    for (&inst_id, pos) in &account.positions {
+        if !pos.position.is_zero() && !target_inst_ids.contains(&inst_id) {
+            return Err(YuError::DataError(format!("active position inst_id {} missing from targets", inst_id)));
+        }
+    }
+
+    // 初始化本 tick 期末结算时间戳（对应 next_close 时刻）、各类累加指标、订单列表与新持仓映射。
+    let timestamp: UnixTimeStamp = targets.next_timestamp;
+    let mut total_realized_pnl = Decimal::ZERO;
+    let mut total_unrealized_pnl = Decimal::ZERO;
+    let mut total_funding_fee = Decimal::ZERO;
+    let mut total_commission = Decimal::ZERO;
+    let mut total_hold_value = Decimal::ZERO;
+    let mut total_trade_value = Decimal::ZERO;
+    let mut order_infos: Vec<OrderInfo> = Vec::with_capacity(targets.value.len());
+    let mut new_positions: HashMap<u64, BacktestPosition> = HashMap::with_capacity(targets.value.len());
+    let default_position = BacktestPosition {
+        position: Decimal::ZERO,
+        entry_price: Decimal::ZERO,
+    };
+
+    // 遍历本 tick 目标仓位：先计算成交与已实现结算，再更新持仓并计算盯市指标。
+    for target in &targets.value {
+        let instrument = instruments
+            .get(&target.inst_id)
+            .ok_or_else(|| YuError::DataError(format!("instrument {} not found", target.inst_id)))?;
+        let position = account.positions.get(&target.inst_id).unwrap_or(&default_position);
+        let ready = calculate_one_instrument_one_tick(target, position, instrument, c_rate)?;
+
+        // 更新持仓状态并在唯一一处计算资金费、未实现盈亏与持仓价值。
+        let order_amount = ready.order_info.order_amount;
+        let trade_price = ready.order_info.entry_price;
+        let updated_position = update_position(position, order_amount, trade_price);
+        // 空仓（含下架强平清零）时盯市指标与资金费均为零；活跃持仓统一使用 next_close 作为盯市价计算。
+        let (funding_fee, unrealized_pnl, hold_value) = if updated_position.position.is_zero() {
+            (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO)
+        } else {
+            // 活跃持仓盯市基准价（取下一周期收盘价 next_close）。
+            let mark_price = target.next_close.filter(|&price| price > Decimal::ZERO).ok_or_else(|| {
+                YuError::DataError(format!(
+                    "missing or non-positive next_close for active position inst_id {}",
+                    target.inst_id
+                ))
+            })?;
+            let funding_fee = target
+                .funding_fee
+                .map_or(Decimal::ZERO, |rate| -updated_position.position * mark_price * rate);
+            let unrealized_pnl = (mark_price - updated_position.entry_price) * updated_position.position;
+            let hold_value = updated_position.position.abs() * mark_price;
+            (funding_fee, unrealized_pnl, hold_value)
+        };
+
+        // 仅保留非零活跃持仓，并将本标的各项指标累加至账户汇总。
+        if !updated_position.position.is_zero() {
+            new_positions.insert(target.inst_id, updated_position);
+        }
+        total_realized_pnl += ready.pnl.realized_pnl;
+        total_unrealized_pnl += unrealized_pnl;
+        total_funding_fee += funding_fee;
+        total_commission += ready.pnl.commission;
+        total_hold_value += hold_value;
+
+        let trade_value = order_amount.abs() * trade_price;
+        total_trade_value += trade_value;
+        order_infos.push(ready.order_info);
+    }
+
+    // 根据本 tick 的已实现盈亏、资金费与手续费更新钱包余额、保证金余额及风险指标。
+    let wallet_balance = account.wallet_balance + total_realized_pnl + total_funding_fee - total_commission;
+    let margin_balance = wallet_balance + total_unrealized_pnl;
+    let leverage = targets.leverage;
+    let margin_ratio = if total_hold_value > Decimal::ZERO {
+        Some(margin_balance / total_hold_value)
+    } else {
+        None
+    };
+    let trade_value = total_trade_value;
+
+    Ok(TickBacktestResult {
+        account_snapshot: AccountSnapshot {
+            timestamp,
+            wallet_balance,
+            margin_balance,
+            realized_pnl: total_realized_pnl,
+            funding_fee: total_funding_fee,
+            unrealized_pnl: total_unrealized_pnl,
+            commission: total_commission,
+            margin_ratio,
+            trade_value,
+            leverage,
+            positions: new_positions,
         },
-        order_info: OrderInfo {
-            inst_id: target.inst_id,
-            order_amount,
-            unrealized_pnl,
-            realized_pnl,
-            // OrderInfo描述本次成交，不承载账户持仓的加权入场价。
-            entry_price: trade_price,
-            order_reason,
-        },
+        order_infos,
     })
 }
 
@@ -202,13 +393,14 @@ mod tests {
     use rust_decimal::dec;
 
     struct TestInstrument {
+        inst_id: u64,
         min_trade_size: Decimal,
         min_trade_quantity: Decimal,
     }
 
     impl BacktestInstTrait for TestInstrument {
         fn inst_id(&self) -> u64 {
-            7
+            self.inst_id
         }
 
         fn symbol(&self) -> &str {
@@ -245,15 +437,36 @@ mod tests {
     }
 
     fn instrument(min_trade_size: Decimal, min_trade_quantity: Decimal) -> BacktestInst {
+        instrument_with_id(7, min_trade_size, min_trade_quantity)
+    }
+
+    fn instrument_with_id(inst_id: u64, min_trade_size: Decimal, min_trade_quantity: Decimal) -> BacktestInst {
         Box::new(TestInstrument {
+            inst_id,
             min_trade_size,
             min_trade_quantity,
         })
     }
 
-    // 测试目的：验证 position_target 直接作为目标数量，并汇总交易盈亏、资金费和手续费。
-    // 准备数据/过程：目标数量为 10，设置下一周期价格与资金费率后执行计算。
-    // 预期结果：目标下单量为 10；开仓的 realized_pnl 为零，当期资金费为 -10，手续费单独记录。
+    fn account_snapshot(timestamp: UnixTimeStamp, wallet_balance: Decimal, positions: HashMap<u64, BacktestPosition>) -> AccountSnapshot {
+        AccountSnapshot {
+            timestamp,
+            wallet_balance,
+            margin_balance: wallet_balance,
+            realized_pnl: Decimal::ZERO,
+            funding_fee: Decimal::ZERO,
+            unrealized_pnl: Decimal::ZERO,
+            commission: Decimal::ZERO,
+            margin_ratio: None,
+            trade_value: Decimal::ZERO,
+            leverage: Decimal::ZERO,
+            positions,
+        }
+    }
+
+    // 测试目的：验证 one_instrument_one_tick 按目标数量计算订单成交、已实现盈亏和手续费。
+    // 准备数据/过程：目标数量为 10，设置下一周期价格后执行单标的结算计算。
+    // 预期结果：目标下单量为 10，成交价为 110，开仓的 realized_pnl 为零，手续费为 1.1。
     #[test]
     fn calculates_position_and_pnl_for_a_regular_tick() {
         let target = PositionTarget {
@@ -277,45 +490,12 @@ mod tests {
         assert_eq!(result.order_info.order_amount, Decimal::from(10));
         assert_eq!(result.order_info.entry_price, Decimal::from(110));
         assert_eq!(result.pnl.realized_pnl, Decimal::ZERO);
-        assert_eq!(result.pnl.funding_fee, Decimal::from(-10));
-        assert_eq!(result.pnl.unrealized_pnl, Decimal::from(-100));
         assert_eq!(result.pnl.commission, dec!(1.1));
-        assert_eq!(result.pnl.hold_value, Decimal::from(1000));
-    }
-
-    // 测试目的：验证资金费只按当前周期已有仓位计算，不提前使用新仓位和下一周期收盘价。
-    // 准备数据/过程：保留 2 单位多仓，当前 close 为 100、下一 close 为 120，资金费率为 1%。
-    // 预期结果：当前周期资金费用为 -2，且不计入 realized_pnl。
-    #[test]
-    fn calculates_funding_fee_for_current_period_position() {
-        // 当前 tick 的仓位目标与已有仓位相同，不产生下单量。
-        let target = PositionTarget {
-            inst_id: 7,
-            position_target: Decimal::from(2),
-            close: Decimal::from(100),
-            trade_price: Some(Decimal::from(110)),
-            next_close: Some(Decimal::from(120)),
-            funding_fee: Some(dec!(0.01)),
-        };
-        // 交易前已有 2 单位多仓，资金费用按此仓位计提。
-        let position = BacktestPosition {
-            position: Decimal::from(2),
-            entry_price: Decimal::from(90),
-        };
-        let instrument = instrument(Decimal::from(5), dec!(0.1));
-
-        let result = AmountCalculator::new(dec!(0.001))
-            .one_instrument_one_tick(&target, &position, &instrument)
-            .unwrap();
-
-        assert_eq!(result.order_info.order_amount, Decimal::ZERO);
-        assert_eq!(result.pnl.realized_pnl, Decimal::ZERO);
-        assert_eq!(result.pnl.funding_fee, Decimal::from(-2));
     }
 
     // 测试目的：验证 OrderInfo 的 entry_price 记录本次订单成交价，而不是持仓加权入场价。
     // 准备数据/过程：已有 1 单位、入场价 90 的多仓，目标调整到 2 单位，并以 110 成交。
-    // 预期结果：OrderInfo.entry_price 为 110；未实现盈亏按当前收盘价与调整后的持仓均价计算。
+    // 预期结果：下单量为 1、OrderInfo.entry_price 为 110、已实现盈亏为零、手续费为 0.11。
     #[test]
     fn order_info_uses_this_tick_trade_price() {
         let target = PositionTarget {
@@ -338,12 +518,13 @@ mod tests {
 
         assert_eq!(result.order_info.order_amount, Decimal::ONE);
         assert_eq!(result.order_info.entry_price, Decimal::from(110));
-        assert_eq!(result.pnl.unrealized_pnl, Decimal::from(10));
+        assert_eq!(result.pnl.realized_pnl, Decimal::ZERO);
+        assert_eq!(result.pnl.commission, dec!(0.11));
     }
 
     // 测试目的：验证缺失下一周期价格时按当前收盘价强制平仓。
     // 准备数据/过程：构造 2 单位多仓、90 的入场价及缺失的下一周期成交价，调用单 instrument tick 计算。
-    // 预期结果：下单量为 -2，按当前收盘价实现盈亏并收取手续费，仓位归零。
+    // 预期结果：下单量为 -2，按当前收盘价实现盈亏 20 并收取手续费 0.2。
     #[test]
     fn closes_position_at_current_close_when_next_market_data_is_missing() {
         let target = PositionTarget {
@@ -367,7 +548,6 @@ mod tests {
         assert_eq!(result.order_info.order_amount, Decimal::from(-2));
         assert_eq!(result.order_info.entry_price, Decimal::from(100));
         assert_eq!(result.pnl.realized_pnl, Decimal::from(20));
-        assert_eq!(result.pnl.unrealized_pnl, Decimal::ZERO);
         assert_eq!(result.pnl.commission, dec!(0.2));
         assert!(matches!(result.order_info.order_reason, OrderReason::PositionChange));
     }
@@ -401,7 +581,7 @@ mod tests {
 
     // 测试目的：验证从空头反手为多头时，订单先平空再开多，并按旧空仓方向计算已实现盈亏。
     // 准备数据/过程：交易前持有 2 单位空仓、入场价 100，目标多仓为 3，成交价为 110。
-    // 预期结果：订单为买入 5 单位，已实现盈亏为 -20，新多仓未实现盈亏为 -30。
+    // 预期结果：订单为买入 5 单位，已实现盈亏为 -20，成交价为 110，手续费为 0.55。
     #[test]
     fn reverses_short_position_to_long() {
         // 目标多仓数量和当前周期市场价格。
@@ -421,20 +601,20 @@ mod tests {
         // instrument 的最小名义金额和数量档位。
         let instrument = instrument(Decimal::from(5), dec!(0.1));
 
-        // 按目标仓位差计算本次反手订单及其 PNL。
+        // 按目标仓位差计算本次反手订单及其已实现盈亏。
         let result = AmountCalculator::new(dec!(0.001))
             .one_instrument_one_tick(&target, &position, &instrument)
             .unwrap();
 
         assert_eq!(result.order_info.order_amount, Decimal::from(5));
         assert_eq!(result.pnl.realized_pnl, Decimal::from(-20));
-        assert_eq!(result.pnl.unrealized_pnl, Decimal::from(-30));
+        assert_eq!(result.pnl.commission, dec!(0.55));
         assert_eq!(result.order_info.entry_price, Decimal::from(110));
     }
 
     // 测试目的：验证从空仓直接建立纯空头时，开仓不产生已实现盈亏。
     // 准备数据/过程：以零仓位为起点，目标空仓为 -3，成交价为 110，当前 close 为 100。
-    // 预期结果：订单和新仓位均为 -3，已实现盈亏为零，未实现盈亏为正 30。
+    // 预期结果：订单为 -3，已实现盈亏为零，成交价为 110，手续费为 0.33。
     #[test]
     fn opens_a_pure_short_position() {
         // 目标空仓数量和当前周期市场价格。
@@ -454,14 +634,716 @@ mod tests {
         // instrument 的最小名义金额和数量档位。
         let instrument = instrument(Decimal::from(5), dec!(0.1));
 
-        // 按负目标数量开空并计算成交后的 PNL。
+        // 按负目标数量开空并计算成交后的已实现盈亏。
         let result = AmountCalculator::new(dec!(0.001))
             .one_instrument_one_tick(&target, &position, &instrument)
             .unwrap();
 
         assert_eq!(result.order_info.order_amount, Decimal::from(-3));
         assert_eq!(result.pnl.realized_pnl, Decimal::ZERO);
-        assert_eq!(result.pnl.unrealized_pnl, Decimal::from(30));
+        assert_eq!(result.pnl.commission, dec!(0.33));
         assert_eq!(result.order_info.entry_price, Decimal::from(110));
+    }
+
+    // 测试目的：验证 one_instrument_one_tick 在一般非整数目标数量下的就近档位舍入（向下舍、向上入、负向舍入）。
+    // 准备数据：最小名义金额 5、最小下单精度 0.1、手续费率 0.001，初始空仓 0@0，价格均为 100。
+    // 初始条件、过程与预期输出：分别传入目标 1.24、1.26、-1.26 调用 one_instrument_one_tick，预期下单量分别为 1.2、1.3、-1.3，手续费分别为 0.12、0.13、0.13。
+    #[test]
+    fn rounds_order_amount_to_nearest_min_trade_quantity() {
+        // 构造共享的空仓起点、合约规则与计算器实例。
+        let position = BacktestPosition {
+            position: Decimal::ZERO,
+            entry_price: Decimal::ZERO,
+        };
+        let instrument = instrument(Decimal::from(5), dec!(0.1));
+        let calculator = AmountCalculator::new(dec!(0.001));
+
+        // 校验正向向下舍入：1.24 -> 1.2。
+        let down_target = PositionTarget {
+            inst_id: 7,
+            position_target: dec!(1.24),
+            close: Decimal::from(100),
+            trade_price: Some(Decimal::from(100)),
+            next_close: Some(Decimal::from(100)),
+            funding_fee: None,
+        };
+        let down_result = calculator.one_instrument_one_tick(&down_target, &position, &instrument).unwrap();
+        assert_eq!(down_result.order_info.order_amount, dec!(1.2));
+        assert_eq!(down_result.pnl.commission, dec!(0.12));
+
+        // 校验正向向上入：1.26 -> 1.3。
+        let up_target = PositionTarget {
+            inst_id: 7,
+            position_target: dec!(1.26),
+            close: Decimal::from(100),
+            trade_price: Some(Decimal::from(100)),
+            next_close: Some(Decimal::from(100)),
+            funding_fee: None,
+        };
+        let up_result = calculator.one_instrument_one_tick(&up_target, &position, &instrument).unwrap();
+        assert_eq!(up_result.order_info.order_amount, dec!(1.3));
+        assert_eq!(up_result.pnl.commission, dec!(0.13));
+
+        // 校验负向就近舍入：-1.26 -> -1.3。
+        let short_target = PositionTarget {
+            inst_id: 7,
+            position_target: dec!(-1.26),
+            close: Decimal::from(100),
+            trade_price: Some(Decimal::from(100)),
+            next_close: Some(Decimal::from(100)),
+            funding_fee: None,
+        };
+        let short_result = calculator.one_instrument_one_tick(&short_target, &position, &instrument).unwrap();
+        assert_eq!(short_result.order_info.order_amount, dec!(-1.3));
+        assert_eq!(short_result.pnl.commission, dec!(0.13));
+    }
+
+    // 测试目的：验证 one_instrument_one_tick 在档位中点（.5）临界值时采用银行家舍入（MidpointNearestEven，四舍六入五成双）。
+    // 准备数据：最小名义金额 5、最小下单精度 0.1、手续费率 0.001，初始空仓 0@0，价格均为 100。
+    // 初始条件、过程与预期输出：传入 1.25、1.35、-1.25、-1.35，分别向最近偶数档位舍入为 1.2、1.4、-1.2、-1.4。
+    #[test]
+    fn rounds_midpoint_order_amount_with_bankers_rounding() {
+        // 构造共享的空仓起点、合约规则与计算器实例。
+        let position = BacktestPosition {
+            position: Decimal::ZERO,
+            entry_price: Decimal::ZERO,
+        };
+        let instrument = instrument(Decimal::from(5), dec!(0.1));
+        let calculator = AmountCalculator::new(dec!(0.001));
+
+        // 准备四组中点临界目标数量与对应预期偶数档位。
+        let cases = [
+            (dec!(1.25), dec!(1.2)),
+            (dec!(1.35), dec!(1.4)),
+            (dec!(-1.25), dec!(-1.2)),
+            (dec!(-1.35), dec!(-1.4)),
+        ];
+        // 逐一验证正负中点均向偶数档位舍入。
+        for (raw_target, expected_amount) in cases {
+            let target = PositionTarget {
+                inst_id: 7,
+                position_target: raw_target,
+                close: Decimal::from(100),
+                trade_price: Some(Decimal::from(100)),
+                next_close: Some(Decimal::from(100)),
+                funding_fee: None,
+            };
+            let result = calculator.one_instrument_one_tick(&target, &position, &instrument).unwrap();
+            assert_eq!(result.order_info.order_amount, expected_amount);
+        }
+    }
+
+    // 测试目的：验证目标为零的小额清仓单可绕过 min_trade_size 限制正常平仓，而非零目标的小额减仓单仍会被过滤跳过。
+    // 准备数据：min_trade_size=5、min_trade_quantity=0.01、c_rate=0.001，已有小额多仓 0.02@100，close=100、trade_price=110、next_close=120。
+    // 初始条件、过程与预期输出：目标为 0 时下单 -0.02（名义额 2 < 5 仍成交），realized_pnl=0.2、commission=0.0022、OrderReason::ReBalance；目标为 0.01 时（名义额 1 < 5）被过滤跳过，下单量为 0。
+    #[test]
+    fn allows_small_close_order_below_minimum_trade_size() {
+        // 构造小额初始多仓、合约规则与计算器实例。
+        let position = BacktestPosition {
+            position: dec!(0.02),
+            entry_price: Decimal::from(100),
+        };
+        let instrument = instrument(Decimal::from(5), dec!(0.01));
+        let calculator = AmountCalculator::new(dec!(0.001));
+
+        // 验证目标为零的小额清仓单绕过最小名义金额限制成交。
+        let close_target = PositionTarget {
+            inst_id: 7,
+            position_target: Decimal::ZERO,
+            close: Decimal::from(100),
+            trade_price: Some(Decimal::from(110)),
+            next_close: Some(Decimal::from(120)),
+            funding_fee: None,
+        };
+        let close_result = calculator.one_instrument_one_tick(&close_target, &position, &instrument).unwrap();
+        assert_eq!(close_result.order_info.order_amount, dec!(-0.02));
+        assert_eq!(close_result.order_info.entry_price, Decimal::from(110));
+        assert_eq!(close_result.pnl.realized_pnl, dec!(0.2));
+        assert_eq!(close_result.pnl.commission, dec!(0.0022));
+        assert!(matches!(close_result.order_info.order_reason, OrderReason::ReBalance));
+
+        // 对照：非零目标的小额减仓单低于最小名义金额时仍会被过滤跳过。
+        let partial_target = PositionTarget {
+            inst_id: 7,
+            position_target: dec!(0.01),
+            close: Decimal::from(100),
+            trade_price: Some(Decimal::from(110)),
+            next_close: Some(Decimal::from(120)),
+            funding_fee: None,
+        };
+        let partial_result = calculator.one_instrument_one_tick(&partial_target, &position, &instrument).unwrap();
+        assert_eq!(partial_result.order_info.order_amount, Decimal::ZERO);
+        assert_eq!(partial_result.pnl.realized_pnl, Decimal::ZERO);
+        assert_eq!(partial_result.pnl.commission, Decimal::ZERO);
+    }
+
+    // 测试目的：验证 AmountCalculator::one_tick 能够汇总单合约成交结果、更新 AccountSnapshot 持仓状态并按 next_close 计算盯市盈亏与资金费。
+    // 准备数据：初始钱包余额 10000、空持仓映射，手续费率 0.001，目标输入杠杆 1，设置信号时间 2000、结算时间 3000，合约目标仓位为 10（成交价 110、下一周期收盘价 120、下一周期资金费率 0.01）。
+    // 过程与预期输出：调用 one_tick 后，新快照时间戳为结算时间 3000、持仓更新为 10@110，funding_fee 为 -12，unrealized_pnl 为 100，commission 为 1.1，wallet_balance 为 9986.9，margin_balance 为 10086.9，margin_ratio 为 Some(10086.9 / 1200)，trade_value 为 1100，leverage 为 1。
+    #[test]
+    fn calculates_account_snapshot_and_orders_for_one_tick() {
+        // 准备合约规则集合。
+        let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
+        instruments.insert(7, instrument(Decimal::from(5), dec!(0.1)));
+
+        // 准备上一 tick 的账户快照（含空活跃持仓）和本 tick 的目标仓位。
+        let account = AccountSnapshot {
+            timestamp: 1000,
+            wallet_balance: Decimal::from(10000),
+            margin_balance: Decimal::from(10000),
+            realized_pnl: Decimal::ZERO,
+            funding_fee: Decimal::ZERO,
+            unrealized_pnl: Decimal::ZERO,
+            commission: Decimal::ZERO,
+            margin_ratio: None,
+            trade_value: Decimal::ZERO,
+            leverage: Decimal::ZERO,
+            positions: HashMap::new(),
+        };
+        let targets = TimestampPositionTarget {
+            timestamp: 2000,
+            next_timestamp: 3000,
+            leverage: Decimal::ONE,
+            value: vec![PositionTarget {
+                inst_id: 7,
+                position_target: Decimal::from(10),
+                close: Decimal::from(100),
+                trade_price: Some(Decimal::from(110)),
+                next_close: Some(Decimal::from(120)),
+                funding_fee: Some(dec!(0.01)),
+            }],
+        };
+
+        // 执行账户单 tick 计算并校验账户快照、更新后持仓与订单汇总结果。
+        let result = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments).unwrap();
+
+        assert_eq!(result.account_snapshot.timestamp, 3000);
+        assert_eq!(result.account_snapshot.realized_pnl, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.funding_fee, Decimal::from(-12));
+        assert_eq!(result.account_snapshot.unrealized_pnl, Decimal::from(100));
+        assert_eq!(result.account_snapshot.commission, dec!(1.1));
+        assert_eq!(result.account_snapshot.wallet_balance, dec!(9986.9));
+        assert_eq!(result.account_snapshot.margin_balance, dec!(10086.9));
+        assert_eq!(result.account_snapshot.margin_ratio, Some(dec!(10086.9) / Decimal::from(1200)));
+        assert_eq!(result.account_snapshot.trade_value, Decimal::from(1100));
+        assert_eq!(result.account_snapshot.leverage, Decimal::ONE);
+        assert_eq!(
+            result.account_snapshot.positions.get(&7),
+            Some(&BacktestPosition {
+                position: Decimal::from(10),
+                entry_price: Decimal::from(110),
+            })
+        );
+        assert_eq!(result.order_infos.len(), 1);
+    }
+
+    // 测试目的：验证部分减仓时只兑现平仓部分的已实现盈亏，剩余持仓保留原入场均价并按 next_close 计提浮盈与资金费。
+    // 准备数据：钱包余额 10000，已有 10@100 多仓，手续费率 0.001，目标持仓减至 4（成交价 110、下期收盘 120、资金费率 0.01）。
+    // 过程与预期输出：下单量 -6，realized_pnl=60，funding_fee=-4.8，unrealized_pnl=80，commission=0.66，wallet_balance=10054.54，margin_balance=10134.54，trade_value=660，剩余持仓 4@100。
+    #[test]
+    fn reduces_long_position_and_preserves_entry_price() {
+        let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
+        instruments.insert(7, instrument(Decimal::from(5), dec!(0.1)));
+        let mut positions = HashMap::new();
+        positions.insert(
+            7,
+            BacktestPosition {
+                position: Decimal::from(10),
+                entry_price: Decimal::from(100),
+            },
+        );
+        let account = account_snapshot(1000, Decimal::from(10000), positions);
+        let targets = TimestampPositionTarget {
+            timestamp: 2000,
+            next_timestamp: 3000,
+            leverage: Decimal::ONE,
+            value: vec![PositionTarget {
+                inst_id: 7,
+                position_target: Decimal::from(4),
+                close: Decimal::from(105),
+                trade_price: Some(Decimal::from(110)),
+                next_close: Some(Decimal::from(120)),
+                funding_fee: Some(dec!(0.01)),
+            }],
+        };
+
+        let result = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments).unwrap();
+
+        assert_eq!(result.order_infos[0].order_amount, Decimal::from(-6));
+        assert_eq!(result.account_snapshot.realized_pnl, Decimal::from(60));
+        assert_eq!(result.account_snapshot.funding_fee, dec!(-4.8));
+        assert_eq!(result.account_snapshot.unrealized_pnl, Decimal::from(80));
+        assert_eq!(result.account_snapshot.commission, dec!(0.66));
+        assert_eq!(result.account_snapshot.wallet_balance, dec!(10054.54));
+        assert_eq!(result.account_snapshot.margin_balance, dec!(10134.54));
+        assert_eq!(result.account_snapshot.margin_ratio, Some(dec!(10134.54) / Decimal::from(480)));
+        assert_eq!(result.account_snapshot.trade_value, Decimal::from(660));
+        assert_eq!(
+            result.account_snapshot.positions.get(&7),
+            Some(&BacktestPosition {
+                position: Decimal::from(4),
+                entry_price: Decimal::from(100),
+            })
+        );
+    }
+
+    // 测试目的：验证全部清仓后账户回到空仓状态，不收取下期资金费且保证金率为 None。
+    // 准备数据：钱包余额 10000，已有 10@100 多仓，目标仓位为 0（成交价 110、下期收盘 120、资金费率 0.01）。
+    // 过程与预期输出：realized_pnl=100，funding_fee=0，unrealized_pnl=0，commission=1.1，wallet_balance=10098.9，margin_ratio=None，positions 为空。
+    #[test]
+    fn closes_entire_position_and_clears_margin_ratio() {
+        let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
+        instruments.insert(7, instrument(Decimal::from(5), dec!(0.1)));
+        let mut positions = HashMap::new();
+        positions.insert(
+            7,
+            BacktestPosition {
+                position: Decimal::from(10),
+                entry_price: Decimal::from(100),
+            },
+        );
+        let account = account_snapshot(1000, Decimal::from(10000), positions);
+        let targets = TimestampPositionTarget {
+            timestamp: 2000,
+            next_timestamp: 3000,
+            leverage: Decimal::ONE,
+            value: vec![PositionTarget {
+                inst_id: 7,
+                position_target: Decimal::ZERO,
+                close: Decimal::from(105),
+                trade_price: Some(Decimal::from(110)),
+                next_close: Some(Decimal::from(120)),
+                funding_fee: Some(dec!(0.01)),
+            }],
+        };
+
+        let result = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments).unwrap();
+
+        assert_eq!(result.account_snapshot.realized_pnl, Decimal::from(100));
+        assert_eq!(result.account_snapshot.funding_fee, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.unrealized_pnl, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.commission, dec!(1.1));
+        assert_eq!(result.account_snapshot.wallet_balance, dec!(10098.9));
+        assert_eq!(result.account_snapshot.margin_balance, dec!(10098.9));
+        assert_eq!(result.account_snapshot.margin_ratio, None);
+        assert_eq!(result.account_snapshot.trade_value, Decimal::from(1100));
+        assert!(result.account_snapshot.positions.is_empty());
+    }
+
+    // 测试目的：验证多翻空反手建仓时，先结算旧多头盈亏，再以成交价记录新空头均价，并在正资金费率下收取资金费。
+    // 准备数据：钱包余额 10000，已有 5@100 多仓，目标反手做空 -5（成交价 110、下期收盘 100、资金费率 0.01）。
+    // 过程与预期输出：下单量 -10，realized_pnl=50，funding_fee=5，unrealized_pnl=50，commission=1.1，wallet_balance=10053.9，margin_balance=10103.9，持仓更新为 -5@110。
+    #[test]
+    fn reverses_long_to_short_and_receives_positive_funding() {
+        let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
+        instruments.insert(7, instrument(Decimal::from(5), dec!(0.1)));
+        let mut positions = HashMap::new();
+        positions.insert(
+            7,
+            BacktestPosition {
+                position: Decimal::from(5),
+                entry_price: Decimal::from(100),
+            },
+        );
+        let account = account_snapshot(1000, Decimal::from(10000), positions);
+        let targets = TimestampPositionTarget {
+            timestamp: 2000,
+            next_timestamp: 3000,
+            leverage: Decimal::ONE,
+            value: vec![PositionTarget {
+                inst_id: 7,
+                position_target: Decimal::from(-5),
+                close: Decimal::from(108),
+                trade_price: Some(Decimal::from(110)),
+                next_close: Some(Decimal::from(100)),
+                funding_fee: Some(dec!(0.01)),
+            }],
+        };
+
+        let result = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments).unwrap();
+
+        assert_eq!(result.order_infos[0].order_amount, Decimal::from(-10));
+        assert_eq!(result.account_snapshot.realized_pnl, Decimal::from(50));
+        assert_eq!(result.account_snapshot.funding_fee, Decimal::from(5));
+        assert_eq!(result.account_snapshot.unrealized_pnl, Decimal::from(50));
+        assert_eq!(result.account_snapshot.commission, dec!(1.1));
+        assert_eq!(result.account_snapshot.wallet_balance, dec!(10053.9));
+        assert_eq!(result.account_snapshot.margin_balance, dec!(10103.9));
+        assert_eq!(result.account_snapshot.margin_ratio, Some(dec!(10103.9) / Decimal::from(500)));
+        assert_eq!(result.account_snapshot.trade_value, Decimal::from(1100));
+        assert_eq!(
+            result.account_snapshot.positions.get(&7),
+            Some(&BacktestPosition {
+                position: Decimal::from(-5),
+                entry_price: Decimal::from(110),
+            })
+        );
+    }
+
+    // 测试目的：验证微小调仓被最小名义金额过滤（未产生订单）时，仍按 next_close 正常更新浮盈、持仓价值与资金费。
+    // 准备数据：已有 10@100 多仓，最小下单额 5，目标调整为 10.02（名义差额 2 < 5），下期收盘 120，资金费率 0.005。
+    // 过程与预期输出：order_amount=0、trade_value=0、commission=0、realized_pnl=0，但 funding_fee=-6、unrealized_pnl=200、wallet_balance=9994、margin_balance=10194。
+    #[test]
+    fn holds_position_without_order_and_still_marks_to_market() {
+        let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
+        instruments.insert(7, instrument(Decimal::from(5), dec!(0.01)));
+        let mut positions = HashMap::new();
+        positions.insert(
+            7,
+            BacktestPosition {
+                position: Decimal::from(10),
+                entry_price: Decimal::from(100),
+            },
+        );
+        let account = account_snapshot(1000, Decimal::from(10000), positions);
+        let targets = TimestampPositionTarget {
+            timestamp: 2000,
+            next_timestamp: 3000,
+            leverage: Decimal::ONE,
+            value: vec![PositionTarget {
+                inst_id: 7,
+                position_target: dec!(10.02),
+                close: Decimal::from(100),
+                trade_price: Some(Decimal::from(105)),
+                next_close: Some(Decimal::from(120)),
+                funding_fee: Some(dec!(0.005)),
+            }],
+        };
+
+        let result = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments).unwrap();
+
+        assert_eq!(result.order_infos[0].order_amount, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.trade_value, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.commission, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.realized_pnl, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.funding_fee, Decimal::from(-6));
+        assert_eq!(result.account_snapshot.unrealized_pnl, Decimal::from(200));
+        assert_eq!(result.account_snapshot.wallet_balance, Decimal::from(9994));
+        assert_eq!(result.account_snapshot.margin_balance, Decimal::from(10194));
+        assert_eq!(result.account_snapshot.margin_ratio, Some(Decimal::from(10194) / Decimal::from(1200)));
+        assert_eq!(
+            result.account_snapshot.positions.get(&7),
+            Some(&BacktestPosition {
+                position: Decimal::from(10),
+                entry_price: Decimal::from(100),
+            })
+        );
+    }
+
+    // 测试目的：验证多空对冲组合中资金费净额、双边绝对值持仓价值、保证金率以及账户余额恒等式。
+    // 准备数据：初始钱包 10000，杠杆 2；同时做多标的 7（100@100，下期 105）和做空标的 8（-100@100，下期 102），资金费率均为 0.01，手续费率 0.001。
+    // 过程与预期输出：funding_fee=-3（-105+102）、commission=20、unrealized_pnl=300（500-200）、hold_value=20700（双边总敞口），margin_ratio=Some(10277/20700)。
+    #[test]
+    fn hedged_long_and_short_portfolio_uses_gross_hold_value() {
+        let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
+        instruments.insert(7, instrument_with_id(7, Decimal::from(5), dec!(0.1)));
+        instruments.insert(8, instrument_with_id(8, Decimal::from(5), dec!(0.1)));
+        let account = account_snapshot(1000, Decimal::from(10000), HashMap::new());
+        let targets = TimestampPositionTarget {
+            timestamp: 2000,
+            next_timestamp: 3000,
+            leverage: Decimal::from(2),
+            value: vec![
+                PositionTarget {
+                    inst_id: 7,
+                    position_target: Decimal::from(100),
+                    close: Decimal::from(100),
+                    trade_price: Some(Decimal::from(100)),
+                    next_close: Some(Decimal::from(105)),
+                    funding_fee: Some(dec!(0.01)),
+                },
+                PositionTarget {
+                    inst_id: 8,
+                    position_target: Decimal::from(-100),
+                    close: Decimal::from(100),
+                    trade_price: Some(Decimal::from(100)),
+                    next_close: Some(Decimal::from(102)),
+                    funding_fee: Some(dec!(0.01)),
+                },
+            ],
+        };
+
+        let result = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments).unwrap();
+        let snapshot = &result.account_snapshot;
+
+        assert_eq!(snapshot.realized_pnl, Decimal::ZERO);
+        assert_eq!(snapshot.funding_fee, Decimal::from(-3));
+        assert_eq!(snapshot.commission, Decimal::from(20));
+        assert_eq!(snapshot.unrealized_pnl, Decimal::from(300));
+        assert_eq!(snapshot.trade_value, Decimal::from(20000));
+        assert_eq!(snapshot.wallet_balance, Decimal::from(9977));
+        assert_eq!(snapshot.margin_balance, Decimal::from(10277));
+        assert_eq!(snapshot.margin_ratio, Some(Decimal::from(10277) / Decimal::from(20700)));
+        assert_eq!(snapshot.leverage, Decimal::from(2));
+        assert_eq!(snapshot.positions.len(), 2);
+        assert_eq!(
+            snapshot.wallet_balance,
+            account.wallet_balance + snapshot.realized_pnl + snapshot.funding_fee - snapshot.commission
+        );
+    }
+
+    // 测试目的：验证负资金费率下多头收取资金费、空头支付资金费的方向正确性。
+    // 准备数据：手续费率 0，价格恒定 100，资金费率 -0.01，分别持有 10 份多头和 -10 份空头调用 one_tick。
+    // 过程与预期输出：多头 funding_fee=+10、wallet_balance=10010；空头 funding_fee=-10、wallet_balance=9990。
+    #[test]
+    fn applies_negative_funding_rate_correctly_for_long_and_short() {
+        let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
+        instruments.insert(7, instrument(Decimal::from(5), dec!(0.1)));
+        let calculator = AmountCalculator::new(Decimal::ZERO);
+        let account = account_snapshot(1000, Decimal::from(10000), HashMap::new());
+
+        let long_targets = TimestampPositionTarget {
+            timestamp: 2000,
+            next_timestamp: 3000,
+            leverage: Decimal::ONE,
+            value: vec![PositionTarget {
+                inst_id: 7,
+                position_target: Decimal::from(10),
+                close: Decimal::from(100),
+                trade_price: Some(Decimal::from(100)),
+                next_close: Some(Decimal::from(100)),
+                funding_fee: Some(dec!(-0.01)),
+            }],
+        };
+        let short_targets = TimestampPositionTarget {
+            timestamp: 2000,
+            next_timestamp: 3000,
+            leverage: Decimal::ONE,
+            value: vec![PositionTarget {
+                inst_id: 7,
+                position_target: Decimal::from(-10),
+                close: Decimal::from(100),
+                trade_price: Some(Decimal::from(100)),
+                next_close: Some(Decimal::from(100)),
+                funding_fee: Some(dec!(-0.01)),
+            }],
+        };
+
+        let long_res = calculator.one_tick(&long_targets, &account, &instruments).unwrap();
+        let short_res = calculator.one_tick(&short_targets, &account, &instruments).unwrap();
+
+        assert_eq!(long_res.account_snapshot.funding_fee, Decimal::from(10));
+        assert_eq!(long_res.account_snapshot.wallet_balance, Decimal::from(10010));
+        assert_eq!(short_res.account_snapshot.funding_fee, Decimal::from(-10));
+        assert_eq!(short_res.account_snapshot.wallet_balance, Decimal::from(9990));
+    }
+
+    // 测试目的：验证连续两个周期接力结算时，账户余额与持仓加权均价正确延续，且 trade_value 只记当期不累加。
+    // 准备数据：第 1 周期以杠杆 1 买入 10@100（下期 110）；第 2 周期以杠杆 2 加仓到 20@110（下期 120），手续费率 0.001。
+    // 过程与预期输出：第 1 期 trade_value=1000、wallet=9999；第 2 期 trade_value=1100（不累加）、leverage=2、持仓 20@105、unrealized_pnl=300、wallet=9997.9。
+    #[test]
+    fn advances_two_consecutive_ticks_without_accumulating_trade_value() {
+        let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
+        instruments.insert(7, instrument(Decimal::from(5), dec!(0.1)));
+        let calculator = AmountCalculator::new(dec!(0.001));
+        let initial_account = account_snapshot(1000, Decimal::from(10000), HashMap::new());
+
+        let tick1_targets = TimestampPositionTarget {
+            timestamp: 2000,
+            next_timestamp: 3000,
+            leverage: Decimal::ONE,
+            value: vec![PositionTarget {
+                inst_id: 7,
+                position_target: Decimal::from(10),
+                close: Decimal::from(100),
+                trade_price: Some(Decimal::from(100)),
+                next_close: Some(Decimal::from(110)),
+                funding_fee: None,
+            }],
+        };
+        let tick1 = calculator.one_tick(&tick1_targets, &initial_account, &instruments).unwrap();
+
+        assert_eq!(tick1.account_snapshot.timestamp, 3000);
+        assert_eq!(tick1.account_snapshot.trade_value, Decimal::from(1000));
+        assert_eq!(tick1.account_snapshot.wallet_balance, Decimal::from(9999));
+        assert_eq!(tick1.account_snapshot.margin_balance, Decimal::from(10099));
+
+        let tick2_targets = TimestampPositionTarget {
+            timestamp: 3000,
+            next_timestamp: 4000,
+            leverage: Decimal::from(2),
+            value: vec![PositionTarget {
+                inst_id: 7,
+                position_target: Decimal::from(20),
+                close: Decimal::from(110),
+                trade_price: Some(Decimal::from(110)),
+                next_close: Some(Decimal::from(120)),
+                funding_fee: None,
+            }],
+        };
+        let tick2 = calculator.one_tick(&tick2_targets, &tick1.account_snapshot, &instruments).unwrap();
+
+        assert_eq!(tick2.account_snapshot.timestamp, 4000);
+
+        assert_eq!(tick2.account_snapshot.trade_value, Decimal::from(1100));
+        assert_eq!(tick2.account_snapshot.commission, dec!(1.1));
+        assert_eq!(tick2.account_snapshot.unrealized_pnl, Decimal::from(300));
+        assert_eq!(tick2.account_snapshot.wallet_balance, dec!(9997.9));
+        assert_eq!(tick2.account_snapshot.margin_balance, dec!(10297.9));
+        assert_eq!(tick2.account_snapshot.margin_ratio, Some(dec!(10297.9) / Decimal::from(2400)));
+        assert_eq!(tick2.account_snapshot.leverage, Decimal::from(2));
+        assert_eq!(
+            tick2.account_snapshot.positions.get(&7),
+            Some(&BacktestPosition {
+                position: Decimal::from(20),
+                entry_price: Decimal::from(105),
+            })
+        );
+    }
+
+    // 测试目的：验证合约下架（缺少下期成交价与收盘价）时按当前收盘价强平全仓，不触发缺少 next_close 错误且清空活跃持仓。
+    // 准备数据：钱包余额 10000，已有 10@100 多仓，当前 close=95，trade_price=None、next_close=None、funding_fee=0.01。
+    // 过程与预期输出：以 95 强平 10 份，order_reason 为 PositionChange，realized_pnl=-50、funding_fee=0、commission=0.95、wallet=9949.05、margin_ratio=None、positions 为空。
+    #[test]
+    fn force_closes_delisted_instrument_and_clears_active_position() {
+        let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
+        instruments.insert(7, instrument(Decimal::from(5), dec!(0.1)));
+        let mut positions = HashMap::new();
+        positions.insert(
+            7,
+            BacktestPosition {
+                position: Decimal::from(10),
+                entry_price: Decimal::from(100),
+            },
+        );
+        let account = account_snapshot(1000, Decimal::from(10000), positions);
+        let targets = TimestampPositionTarget {
+            timestamp: 2000,
+            next_timestamp: 3000,
+            leverage: Decimal::ONE,
+            value: vec![PositionTarget {
+                inst_id: 7,
+                position_target: Decimal::from(10),
+                close: Decimal::from(95),
+                trade_price: None,
+                next_close: None,
+                funding_fee: Some(dec!(0.01)),
+            }],
+        };
+
+        let result = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments).unwrap();
+
+        assert_eq!(result.order_infos[0].order_amount, Decimal::from(-10));
+        assert_eq!(result.order_infos[0].order_reason, OrderReason::PositionChange);
+        assert_eq!(result.account_snapshot.realized_pnl, Decimal::from(-50));
+        assert_eq!(result.account_snapshot.funding_fee, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.unrealized_pnl, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.commission, dec!(0.95));
+        assert_eq!(result.account_snapshot.trade_value, Decimal::from(950));
+        assert_eq!(result.account_snapshot.wallet_balance, dec!(9949.05));
+        assert_eq!(result.account_snapshot.margin_balance, dec!(9949.05));
+        assert_eq!(result.account_snapshot.margin_ratio, None);
+        assert!(result.account_snapshot.positions.is_empty());
+    }
+
+    // 测试目的：验证上一 tick 存在的活跃持仓若在本 tick 目标列表中遗漏，必须返回数据错误拦截。
+    // 准备数据：上一 tick 持有 5@100 的标的 7，但本 tick targets.value 为空。
+    // 过程与预期输出：调用 one_tick 返回 YuError::DataError，提示遗漏活跃持仓。
+    #[test]
+    fn rejects_missing_active_position_in_targets() {
+        let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
+        instruments.insert(7, instrument(Decimal::from(5), dec!(0.1)));
+        let mut positions = HashMap::new();
+        positions.insert(
+            7,
+            BacktestPosition {
+                position: Decimal::from(5),
+                entry_price: Decimal::from(100),
+            },
+        );
+        let account = account_snapshot(1000, Decimal::from(10000), positions);
+        let targets = TimestampPositionTarget {
+            timestamp: 2000,
+            next_timestamp: 3000,
+            leverage: Decimal::ONE,
+            value: vec![],
+        };
+
+        let Err(err) = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments) else {
+            panic!("expected missing active position error");
+        };
+
+        assert!(matches!(err, YuError::DataError(message) if message.contains("missing from targets")));
+    }
+
+    // 测试目的：验证本 tick 目标列表中出现重复 inst_id 时直接返回数据错误拦截。
+    // 准备数据：targets.value 中包含两条 inst_id=7 的目标记录。
+    // 过程与预期输出：调用 one_tick 返回 YuError::DataError，提示 duplicate target inst_id。
+    #[test]
+    fn rejects_duplicate_inst_id_in_targets() {
+        let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
+        instruments.insert(7, instrument(Decimal::from(5), dec!(0.1)));
+        let account = account_snapshot(1000, Decimal::from(10000), HashMap::new());
+        let targets = TimestampPositionTarget {
+            timestamp: 2000,
+            next_timestamp: 3000,
+            leverage: Decimal::ONE,
+            value: vec![
+                PositionTarget {
+                    inst_id: 7,
+                    position_target: Decimal::from(5),
+                    close: Decimal::from(100),
+                    trade_price: Some(Decimal::from(100)),
+                    next_close: Some(Decimal::from(105)),
+                    funding_fee: None,
+                },
+                PositionTarget {
+                    inst_id: 7,
+                    position_target: Decimal::from(10),
+                    close: Decimal::from(100),
+                    trade_price: Some(Decimal::from(100)),
+                    next_close: Some(Decimal::from(105)),
+                    funding_fee: None,
+                },
+            ],
+        };
+
+        let Err(err) = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments) else {
+            panic!("expected missing active position error");
+        };
+
+        assert!(matches!(err, YuError::DataError(message) if message.contains("duplicate target inst_id")));
+    }
+
+    // 测试目的：验证活跃持仓在 funding_fee=None 时（如现货或非结算周期）资金费明确计为零，且其余盯市与余额指标正常结算。
+    // 准备数据：初始钱包余额 10000、空仓快照，手续费率 0.001，目标持仓 10（close=100、trade_price=110、next_close=120、funding_fee=None）。
+    // 初始条件、过程与预期输出：调用 one_tick 后，timestamp=3000、funding_fee=0、realized_pnl=0、unrealized_pnl=100、commission=1.1、wallet_balance=9998.9、margin_balance=10098.9、margin_ratio=Some(10098.9/1200)，持仓更新为 10@110。
+    #[test]
+    fn charges_zero_funding_fee_for_active_position_when_funding_rate_is_none() {
+        // 准备合约规则集合、初始空仓账户快照与 funding_fee=None 的目标仓位。
+        let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
+        instruments.insert(7, instrument(Decimal::from(5), dec!(0.1)));
+        let account = account_snapshot(1000, Decimal::from(10000), HashMap::new());
+        let targets = TimestampPositionTarget {
+            timestamp: 2000,
+            next_timestamp: 3000,
+            leverage: Decimal::ONE,
+            value: vec![PositionTarget {
+                inst_id: 7,
+                position_target: Decimal::from(10),
+                close: Decimal::from(100),
+                trade_price: Some(Decimal::from(110)),
+                next_close: Some(Decimal::from(120)),
+                funding_fee: None,
+            }],
+        };
+
+        // 执行单 tick 结算并明确断言活跃持仓下资金费为零、盯市与余额计算正确。
+        let result = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments).unwrap();
+        assert_eq!(result.account_snapshot.timestamp, 3000);
+        assert_eq!(result.account_snapshot.funding_fee, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.realized_pnl, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.unrealized_pnl, Decimal::from(100));
+        assert_eq!(result.account_snapshot.commission, dec!(1.1));
+        assert_eq!(result.account_snapshot.wallet_balance, dec!(9998.9));
+        assert_eq!(result.account_snapshot.margin_balance, dec!(10098.9));
+        assert_eq!(result.account_snapshot.margin_ratio, Some(dec!(10098.9) / Decimal::from(1200)));
+        assert_eq!(
+            result.account_snapshot.positions.get(&7),
+            Some(&BacktestPosition {
+                position: Decimal::from(10),
+                entry_price: Decimal::from(110),
+            })
+        );
     }
 }
