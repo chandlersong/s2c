@@ -1,3 +1,4 @@
+use crate::backtest::models::BacktestConfig;
 use crate::backtest::results::models::{
     AccountSnapshot, BacktestPosition, OrderInfo, OrderReason, PNL, PositionTarget, ReadyPosChg, TickBacktestResult, TimestampPositionTarget,
 };
@@ -36,20 +37,20 @@ pub trait OneTickAmountCalculatorTrait {
 
 pub type OneTickAmountCalculator = Arc<dyn OneTickAmountCalculatorTrait + Send + Sync>;
 
-pub fn new_one_tick_amount_calculator(c_rate: Decimal) -> OneTickAmountCalculator {
-    Arc::new(AmountCalculator::new(c_rate))
+pub fn new_one_tick_amount_calculator(config: BacktestConfig) -> OneTickAmountCalculator {
+    Arc::new(AmountCalculator::new(config))
 }
 
-/// 使用固定手续费率执行仓位变化与盈亏计算。
+/// 使用回测配置执行仓位变化、盈亏与爆仓计算。
 pub struct AmountCalculator {
-    /// 此计算器实例使用的手续费率。
-    pub c_rate: Decimal,
+    /// 此计算器实例使用的回测配置（含手续费率与维持保证金率阈值）。
+    pub config: BacktestConfig,
 }
 
 impl AmountCalculator {
-    /// 创建手续费率固定为 `c_rate` 的计算器。
-    pub fn new(c_rate: Decimal) -> Self {
-        Self { c_rate }
+    /// 使用指定的 `BacktestConfig` 创建计算器。
+    pub fn new(config: BacktestConfig) -> Self {
+        Self { config }
     }
 }
 
@@ -60,7 +61,7 @@ impl OneTickAmountCalculatorTrait for AmountCalculator {
         position: &BacktestPosition,
         instruments: &BacktestInst,
     ) -> Result<ReadyPosChg, YuError> {
-        calculate_one_instrument_one_tick(target, position, instruments, self.c_rate)
+        calculate_one_instrument_one_tick(target, position, instruments, self.config.c_rate)
     }
 
     fn one_tick(
@@ -69,7 +70,7 @@ impl OneTickAmountCalculatorTrait for AmountCalculator {
         account: &AccountSnapshot,
         instruments: &HashMap<u64, BacktestInst>,
     ) -> Result<TickBacktestResult, YuError> {
-        calculate_one_tick(targets, account, instruments, self.c_rate)
+        calculate_one_tick(targets, account, instruments, &self.config)
     }
 }
 
@@ -230,6 +231,7 @@ fn update_position(position: &BacktestPosition, order_amount: Decimal, trade_pri
 /// - 复用 `calculate_one_instrument_one_tick` 计算单笔订单成交与已实现结算，并在本函数内统一更新持仓及盯市指标。
 ///
 /// # 数据计算
+/// 0. 若上期账户快照 `account.is_liquidated == true`，本 tick 不再执行任何交易，直接返回归零空仓快照（`timestamp = targets.next_timestamp`、`leverage = targets.leverage`、`is_liquidated = true`、`order_infos` 为空），以保证回测快照数量与时间序列一致。
 /// 1. 校验 `targets.value` 无重复 `inst_id`，且上一 tick `account.positions` 中的活跃持仓均在本 tick 中结算。
 /// 2. 对每个 `PositionTarget` 调用 `calculate_one_instrument_one_tick` 得到成交量、成交价、`realized_pnl` 与 `commission`。
 /// 3. 调用 `update_position` 更新持仓与均价；持仓归零则不写入新快照，非零则写入 `new_positions`。
@@ -240,6 +242,7 @@ fn update_position(position: &BacktestPosition, order_amount: Decimal, trade_pri
 /// 8. `margin_ratio` = `total_hold_value > 0` 时为 `Some(margin_balance / total_hold_value)`，空仓时为 `None`。
 /// 9. `trade_value` = 本 tick 成交总额 `total_trade_value`（不跨 tick 累加，周度/月度换手率由外层按固定时间窗口汇总）。
 /// 10. `AccountSnapshot.timestamp` 取 `targets.next_timestamp`（即 `next_close` 对应的期末结算时刻）。
+/// 11. 爆仓判定：若 `margin_balance <= 0` 或 `margin_ratio < config.min_margin_ratio`，则置 `is_liquidated = true`，清空 `positions`，并将 `wallet_balance`、`margin_balance`、`unrealized_pnl` 归零及 `margin_ratio` 置为 `None`（不额外扣强平手续费）。
 ///
 /// # 时间轴语义与设计说明
 /// - **期末结算时间轴**：一次 `one_tick` 覆盖“`t`（`targets.timestamp`）收盘产生信号 → 下一周期按 `trade_price` 成交调仓 →
@@ -262,7 +265,7 @@ fn update_position(position: &BacktestPosition, order_amount: Decimal, trade_pri
 /// - `targets`: 本 tick 的信号时间戳、期末结算时间戳、目标输入杠杆及所有目标仓位列表。
 /// - `account`: 上一 tick 的账户快照（含上一 tick 的活跃持仓 `positions`）。
 /// - `instruments`: 合约基础信息映射。
-/// - `c_rate`: 本次成交的手续费率。
+/// - `config`: 回测核心配置（含手续费率 `c_rate` 与维持保证金率阈值 `min_margin_ratio`）。
 /// - `target_inst_ids`: 本 tick 目标列表中的所有 `inst_id` 集合，用于防重与漏传校验。
 /// - `timestamp`: 本 tick 的期末结算时间戳 `targets.next_timestamp`。
 /// - `total_realized_pnl` / `total_unrealized_pnl` / `total_funding_fee` / `total_commission`: 本 tick 各项盈亏与费用之和。
@@ -275,13 +278,34 @@ fn update_position(position: &BacktestPosition, order_amount: Decimal, trade_pri
 /// - `updated_position`: 当前标的更新后的持仓数量与入场均价。
 /// - `mark_price`: 活跃持仓盯市基准价（取下一周期收盘价 `target.next_close`）。
 /// - `funding_fee` / `unrealized_pnl` / `hold_value` / `trade_value`: 当前标的资金费、未实现盈亏、持仓价值与成交金额。
-/// - `wallet_balance` / `margin_balance` / `leverage` / `margin_ratio` / `trade_value`: 本 tick 结算后的账户快照指标。
+/// - `wallet_balance` / `margin_balance` / `unrealized_pnl` / `leverage` / `margin_ratio` / `trade_value` / `positions` / `is_liquidated`: 本 tick 结算后的账户快照指标与爆仓标记（爆仓时余额、未实现盈亏与持仓归零，保证金率置为 `None`）。
 fn calculate_one_tick(
     targets: &TimestampPositionTarget,
     account: &AccountSnapshot,
     instruments: &HashMap<u64, BacktestInst>,
-    c_rate: Decimal,
+    config: &BacktestConfig,
 ) -> Result<TickBacktestResult, YuError> {
+    // 若账户在先前周期已爆仓，则本 tick 不再执行任何交易，直接返回归零空仓快照以保持快照数量与时间序列一致。
+    if account.is_liquidated {
+        return Ok(TickBacktestResult {
+            account_snapshot: AccountSnapshot {
+                timestamp: targets.next_timestamp,
+                wallet_balance: Decimal::ZERO,
+                margin_balance: Decimal::ZERO,
+                realized_pnl: Decimal::ZERO,
+                funding_fee: Decimal::ZERO,
+                unrealized_pnl: Decimal::ZERO,
+                commission: Decimal::ZERO,
+                margin_ratio: None,
+                trade_value: Decimal::ZERO,
+                leverage: targets.leverage,
+                positions: HashMap::new(),
+                is_liquidated: true,
+            },
+            order_infos: Vec::new(),
+        });
+    }
+
     // 校验目标列表中没有重复标的，且上一 tick 的所有活跃持仓都在本 tick 目标中得到处理。
     let mut target_inst_ids = HashSet::with_capacity(targets.value.len());
     for target in &targets.value {
@@ -316,7 +340,7 @@ fn calculate_one_tick(
             .get(&target.inst_id)
             .ok_or_else(|| YuError::DataError(format!("instrument {} not found", target.inst_id)))?;
         let position = account.positions.get(&target.inst_id).unwrap_or(&default_position);
-        let ready = calculate_one_instrument_one_tick(target, position, instrument, c_rate)?;
+        let ready = calculate_one_instrument_one_tick(target, position, instrument, config.c_rate)?;
 
         // 更新持仓状态并在唯一一处计算资金费、未实现盈亏与持仓价值。
         let order_amount = ready.order_info.order_amount;
@@ -367,6 +391,15 @@ fn calculate_one_tick(
     };
     let trade_value = total_trade_value;
 
+    // 判定是否触发爆仓：保证金余额耗尽/穿仓，或持仓保证金率低于维持保证金率阈值。
+    let is_liquidated = margin_balance <= Decimal::ZERO || margin_ratio.is_some_and(|ratio| ratio < config.min_margin_ratio);
+    // 触发爆仓时清空持仓并将钱包余额、保证金余额、未实现盈亏归零（不额外扣强平手续费），保证快照字段自洽。
+    let (wallet_balance, margin_balance, unrealized_pnl, margin_ratio, positions) = if is_liquidated {
+        (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, None, HashMap::new())
+    } else {
+        (wallet_balance, margin_balance, total_unrealized_pnl, margin_ratio, new_positions)
+    };
+
     Ok(TickBacktestResult {
         account_snapshot: AccountSnapshot {
             timestamp,
@@ -374,12 +407,13 @@ fn calculate_one_tick(
             margin_balance,
             realized_pnl: total_realized_pnl,
             funding_fee: total_funding_fee,
-            unrealized_pnl: total_unrealized_pnl,
+            unrealized_pnl,
             commission: total_commission,
             margin_ratio,
             trade_value,
             leverage,
-            positions: new_positions,
+            positions,
+            is_liquidated,
         },
         order_infos,
     })
@@ -448,6 +482,10 @@ mod tests {
         })
     }
 
+    fn backtest_config(c_rate: Decimal) -> BacktestConfig {
+        BacktestConfig::new(c_rate, dec!(0.01))
+    }
+
     fn account_snapshot(timestamp: UnixTimeStamp, wallet_balance: Decimal, positions: HashMap<u64, BacktestPosition>) -> AccountSnapshot {
         AccountSnapshot {
             timestamp,
@@ -461,6 +499,7 @@ mod tests {
             trade_value: Decimal::ZERO,
             leverage: Decimal::ZERO,
             positions,
+            is_liquidated: false,
         }
     }
 
@@ -483,7 +522,7 @@ mod tests {
         };
         let instrument = instrument(Decimal::from(5), dec!(0.1));
 
-        let result = AmountCalculator::new(dec!(0.001))
+        let result = AmountCalculator::new(backtest_config(dec!(0.001)))
             .one_instrument_one_tick(&target, &position, &instrument)
             .unwrap();
 
@@ -512,7 +551,7 @@ mod tests {
         };
         let instrument = instrument(Decimal::from(5), dec!(0.1));
 
-        let result = AmountCalculator::new(dec!(0.001))
+        let result = AmountCalculator::new(backtest_config(dec!(0.001)))
             .one_instrument_one_tick(&target, &position, &instrument)
             .unwrap();
 
@@ -541,7 +580,7 @@ mod tests {
         };
         let instrument = instrument(Decimal::from(5), dec!(0.1));
 
-        let result = AmountCalculator::new(dec!(0.001))
+        let result = AmountCalculator::new(backtest_config(dec!(0.001)))
             .one_instrument_one_tick(&target, &position, &instrument)
             .unwrap();
 
@@ -571,7 +610,7 @@ mod tests {
         };
         let instrument = instrument(Decimal::from(5), dec!(0.001));
 
-        let result = AmountCalculator::new(dec!(0.001))
+        let result = AmountCalculator::new(backtest_config(dec!(0.001)))
             .one_instrument_one_tick(&target, &position, &instrument)
             .unwrap();
 
@@ -602,7 +641,7 @@ mod tests {
         let instrument = instrument(Decimal::from(5), dec!(0.1));
 
         // 按目标仓位差计算本次反手订单及其已实现盈亏。
-        let result = AmountCalculator::new(dec!(0.001))
+        let result = AmountCalculator::new(backtest_config(dec!(0.001)))
             .one_instrument_one_tick(&target, &position, &instrument)
             .unwrap();
 
@@ -635,7 +674,7 @@ mod tests {
         let instrument = instrument(Decimal::from(5), dec!(0.1));
 
         // 按负目标数量开空并计算成交后的已实现盈亏。
-        let result = AmountCalculator::new(dec!(0.001))
+        let result = AmountCalculator::new(backtest_config(dec!(0.001)))
             .one_instrument_one_tick(&target, &position, &instrument)
             .unwrap();
 
@@ -656,7 +695,7 @@ mod tests {
             entry_price: Decimal::ZERO,
         };
         let instrument = instrument(Decimal::from(5), dec!(0.1));
-        let calculator = AmountCalculator::new(dec!(0.001));
+        let calculator = AmountCalculator::new(backtest_config(dec!(0.001)));
 
         // 校验正向向下舍入：1.24 -> 1.2。
         let down_target = PositionTarget {
@@ -709,7 +748,7 @@ mod tests {
             entry_price: Decimal::ZERO,
         };
         let instrument = instrument(Decimal::from(5), dec!(0.1));
-        let calculator = AmountCalculator::new(dec!(0.001));
+        let calculator = AmountCalculator::new(backtest_config(dec!(0.001)));
 
         // 准备四组中点临界目标数量与对应预期偶数档位。
         let cases = [
@@ -744,7 +783,7 @@ mod tests {
             entry_price: Decimal::from(100),
         };
         let instrument = instrument(Decimal::from(5), dec!(0.01));
-        let calculator = AmountCalculator::new(dec!(0.001));
+        let calculator = AmountCalculator::new(backtest_config(dec!(0.001)));
 
         // 验证目标为零的小额清仓单绕过最小名义金额限制成交。
         let close_target = PositionTarget {
@@ -799,6 +838,7 @@ mod tests {
             trade_value: Decimal::ZERO,
             leverage: Decimal::ZERO,
             positions: HashMap::new(),
+            is_liquidated: false,
         };
         let targets = TimestampPositionTarget {
             timestamp: 2000,
@@ -815,7 +855,9 @@ mod tests {
         };
 
         // 执行账户单 tick 计算并校验账户快照、更新后持仓与订单汇总结果。
-        let result = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments).unwrap();
+        let result = AmountCalculator::new(backtest_config(dec!(0.001)))
+            .one_tick(&targets, &account, &instruments)
+            .unwrap();
 
         assert_eq!(result.account_snapshot.timestamp, 3000);
         assert_eq!(result.account_snapshot.realized_pnl, Decimal::ZERO);
@@ -867,7 +909,9 @@ mod tests {
             }],
         };
 
-        let result = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments).unwrap();
+        let result = AmountCalculator::new(backtest_config(dec!(0.001)))
+            .one_tick(&targets, &account, &instruments)
+            .unwrap();
 
         assert_eq!(result.order_infos[0].order_amount, Decimal::from(-6));
         assert_eq!(result.account_snapshot.realized_pnl, Decimal::from(60));
@@ -917,7 +961,9 @@ mod tests {
             }],
         };
 
-        let result = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments).unwrap();
+        let result = AmountCalculator::new(backtest_config(dec!(0.001)))
+            .one_tick(&targets, &account, &instruments)
+            .unwrap();
 
         assert_eq!(result.account_snapshot.realized_pnl, Decimal::from(100));
         assert_eq!(result.account_snapshot.funding_fee, Decimal::ZERO);
@@ -960,7 +1006,9 @@ mod tests {
             }],
         };
 
-        let result = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments).unwrap();
+        let result = AmountCalculator::new(backtest_config(dec!(0.001)))
+            .one_tick(&targets, &account, &instruments)
+            .unwrap();
 
         assert_eq!(result.order_infos[0].order_amount, Decimal::from(-10));
         assert_eq!(result.account_snapshot.realized_pnl, Decimal::from(50));
@@ -1010,7 +1058,9 @@ mod tests {
             }],
         };
 
-        let result = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments).unwrap();
+        let result = AmountCalculator::new(backtest_config(dec!(0.001)))
+            .one_tick(&targets, &account, &instruments)
+            .unwrap();
 
         assert_eq!(result.order_infos[0].order_amount, Decimal::ZERO);
         assert_eq!(result.account_snapshot.trade_value, Decimal::ZERO);
@@ -1063,7 +1113,9 @@ mod tests {
             ],
         };
 
-        let result = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments).unwrap();
+        let result = AmountCalculator::new(backtest_config(dec!(0.001)))
+            .one_tick(&targets, &account, &instruments)
+            .unwrap();
         let snapshot = &result.account_snapshot;
 
         assert_eq!(snapshot.realized_pnl, Decimal::ZERO);
@@ -1089,7 +1141,7 @@ mod tests {
     fn applies_negative_funding_rate_correctly_for_long_and_short() {
         let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
         instruments.insert(7, instrument(Decimal::from(5), dec!(0.1)));
-        let calculator = AmountCalculator::new(Decimal::ZERO);
+        let calculator = AmountCalculator::new(backtest_config(Decimal::ZERO));
         let account = account_snapshot(1000, Decimal::from(10000), HashMap::new());
 
         let long_targets = TimestampPositionTarget {
@@ -1135,7 +1187,7 @@ mod tests {
     fn advances_two_consecutive_ticks_without_accumulating_trade_value() {
         let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
         instruments.insert(7, instrument(Decimal::from(5), dec!(0.1)));
-        let calculator = AmountCalculator::new(dec!(0.001));
+        let calculator = AmountCalculator::new(backtest_config(dec!(0.001)));
         let initial_account = account_snapshot(1000, Decimal::from(10000), HashMap::new());
 
         let tick1_targets = TimestampPositionTarget {
@@ -1221,7 +1273,9 @@ mod tests {
             }],
         };
 
-        let result = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments).unwrap();
+        let result = AmountCalculator::new(backtest_config(dec!(0.001)))
+            .one_tick(&targets, &account, &instruments)
+            .unwrap();
 
         assert_eq!(result.order_infos[0].order_amount, Decimal::from(-10));
         assert_eq!(result.order_infos[0].order_reason, OrderReason::PositionChange);
@@ -1259,7 +1313,7 @@ mod tests {
             value: vec![],
         };
 
-        let Err(err) = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments) else {
+        let Err(err) = AmountCalculator::new(backtest_config(dec!(0.001))).one_tick(&targets, &account, &instruments) else {
             panic!("expected missing active position error");
         };
 
@@ -1298,7 +1352,7 @@ mod tests {
             ],
         };
 
-        let Err(err) = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments) else {
+        let Err(err) = AmountCalculator::new(backtest_config(dec!(0.001))).one_tick(&targets, &account, &instruments) else {
             panic!("expected missing active position error");
         };
 
@@ -1329,7 +1383,9 @@ mod tests {
         };
 
         // 执行单 tick 结算并明确断言活跃持仓下资金费为零、盯市与余额计算正确。
-        let result = AmountCalculator::new(dec!(0.001)).one_tick(&targets, &account, &instruments).unwrap();
+        let result = AmountCalculator::new(backtest_config(dec!(0.001)))
+            .one_tick(&targets, &account, &instruments)
+            .unwrap();
         assert_eq!(result.account_snapshot.timestamp, 3000);
         assert_eq!(result.account_snapshot.funding_fee, Decimal::ZERO);
         assert_eq!(result.account_snapshot.realized_pnl, Decimal::ZERO);
@@ -1345,5 +1401,43 @@ mod tests {
                 entry_price: Decimal::from(110),
             })
         );
+    }
+
+    // 测试目的：验证当期末 margin_ratio 低于 BacktestConfig.min_margin_ratio 时触发爆仓，置位 is_liquidated 并清空持仓与余额。
+    // 准备数据：BacktestConfig(c_rate=0.001, min_margin_ratio=0.1)，初始钱包余额 1000、空仓，目标买入 100 份（close=100、trade_price=100、next_close=91、funding_fee=None）。
+    // 初始条件、过程与预期输出：成交额 10000、手续费 10、浮亏 -900，期末爆仓前 margin_balance=90、margin_ratio=90/9100<0.1，触发爆仓后 is_liquidated=true、wallet_balance=0、margin_balance=0、unrealized_pnl=0、margin_ratio=None、positions 为空，commission=10、trade_value=10000、order_infos 长度为 1。
+    #[test]
+    fn liquidates_account_when_margin_ratio_falls_below_min_margin_ratio() {
+        // 准备合约规则、包含维持保证金率阈值的回测配置、初始账户快照与高杠杆目标仓位。
+        let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
+        instruments.insert(7, instrument(Decimal::from(5), dec!(0.1)));
+        let config = BacktestConfig::new(dec!(0.001), dec!(0.1));
+        let account = account_snapshot(1000, Decimal::from(1000), HashMap::new());
+        let targets = TimestampPositionTarget {
+            timestamp: 2000,
+            next_timestamp: 3000,
+            leverage: Decimal::from(10),
+            value: vec![PositionTarget {
+                inst_id: 7,
+                position_target: Decimal::from(100),
+                close: Decimal::from(100),
+                trade_price: Some(Decimal::from(100)),
+                next_close: Some(Decimal::from(91)),
+                funding_fee: None,
+            }],
+        };
+
+        // 执行单 tick 结算并校验触发爆仓后的账户快照归零与清仓状态。
+        let result = AmountCalculator::new(config).one_tick(&targets, &account, &instruments).unwrap();
+        assert!(result.account_snapshot.is_liquidated);
+        assert_eq!(result.account_snapshot.timestamp, 3000);
+        assert_eq!(result.account_snapshot.wallet_balance, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.margin_balance, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.unrealized_pnl, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.margin_ratio, None);
+        assert!(result.account_snapshot.positions.is_empty());
+        assert_eq!(result.account_snapshot.commission, Decimal::from(10));
+        assert_eq!(result.account_snapshot.trade_value, Decimal::from(10000));
+        assert_eq!(result.order_infos.len(), 1);
     }
 }

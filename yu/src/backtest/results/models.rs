@@ -53,6 +53,8 @@ pub struct AccountSnapshot {
     pub leverage: Decimal,
     /// 本 tick 结算后的活跃持仓映射（`inst_id -> BacktestPosition`），仅保留非零持仓，清零标的会在结算后移除。
     pub positions: HashMap<u64, BacktestPosition>,
+    /// 账户是否已触发爆仓（当本 tick 结算后 `margin_ratio < min_margin_ratio` 或 `margin_balance <= 0` 时置为 `true`；一旦为 `true`，后续 tick 将保持归零与空仓状态不再交易，以保证快照数量与时间序列一致）。
+    pub is_liquidated: bool,
 }
 
 /// 完整回测运行结果汇总。
