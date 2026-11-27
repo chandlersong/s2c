@@ -159,6 +159,7 @@ message InstrumentList{
 service SyncInterface {
 
   // 1. 获取服务器里面的所有资产列表
+  // TODO: 这里的返回值应该是一个stream。因为可能会有很多资产。一次性返回可能会有问题。
   rpc ListInstrument(Empty) returns (InstrumentList) {}
 
   // 2. client提供asset id和timestamp，server把timestamp之后的所有数据推送给client

@@ -96,7 +96,7 @@ async fn main() -> Result<(), YuError> {
 /// 1. 可能会有一些已经关闭的instrument。这里也要同步。但是因为这里的问题其实希望client有完整信息，所以就过了吧。
 async fn initial_data(client_service: Arc<SyncClientService>, manager: GrpcChannelManager, start_up_time: UnixTimeStamp) -> Result<(), YuError> {
     let channel = manager.get_channel().await;
-    let mut server = SyncInterfaceClient::new(channel);
+    let mut server = SyncInterfaceClient::new(channel).max_decoding_message_size(16 * 1024 * 1024); // 16 M;
     let resp = server.list_instrument(Request::new(Empty {})).await?;
     let inst_list = resp.into_inner();
     info!("获取instrument列表个数.{}", inst_list.instruments.len());
