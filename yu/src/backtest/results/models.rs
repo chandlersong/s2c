@@ -1,5 +1,7 @@
+use crate::errors::YuError;
 use li::tools::time::UnixTimeStamp;
 use std::collections::HashMap;
+use std::sync::Arc;
 use yue::models::Decimal;
 
 /// 订单产生的原因分类。
@@ -132,4 +134,40 @@ pub struct ReadyPosChg {
     pub pnl: PNL,
     /// 本次单标的生成的订单成交明细。
     pub order_info: OrderInfo,
+}
+
+/// 动态或静态杠杆计算器接口。
+///
+/// 上层回测模块依赖此 trait，以便当前使用固定静态杠杆，后续平滑扩展为基于历史账户曲线的动态杠杆策略。
+#[cfg_attr(any(test, feature = "mockable"), mockall::automock)]
+pub trait LeverageCalculatorTrait {
+    /// 根据历史账户快照（最后一个元素为当前最新快照）与当前信号时间戳，计算本周期目标杠杆。
+    fn cal_leverage(&self, account_history: &[AccountSnapshot], timestamp: UnixTimeStamp) -> Result<Decimal, YuError>;
+}
+
+/// 线程安全的杠杆计算器类型别名。
+pub type LeverageCalculator = Arc<dyn LeverageCalculatorTrait + Send + Sync>;
+
+/// 固定静态杠杆计算器。
+pub struct StaticLeverage {
+    /// 固定目标杠杆倍数。
+    pub leverage: Decimal,
+}
+
+impl StaticLeverage {
+    /// 创建固定目标杠杆为 `leverage` 的静态杠杆计算器。
+    pub fn new(leverage: Decimal) -> Self {
+        Self { leverage }
+    }
+}
+
+impl LeverageCalculatorTrait for StaticLeverage {
+    fn cal_leverage(&self, _account_history: &[AccountSnapshot], _timestamp: UnixTimeStamp) -> Result<Decimal, YuError> {
+        Ok(self.leverage)
+    }
+}
+
+/// 创建包装为 `LeverageCalculator` 的静态杠杆实例。
+pub fn new_static_leverage(leverage: Decimal) -> LeverageCalculator {
+    Arc::new(StaticLeverage::new(leverage))
 }

@@ -231,7 +231,7 @@ fn update_position(position: &BacktestPosition, order_amount: Decimal, trade_pri
 /// - 复用 `calculate_one_instrument_one_tick` 计算单笔订单成交与已实现结算，并在本函数内统一更新持仓及盯市指标。
 ///
 /// # 数据计算
-/// 0. 若上期账户快照 `account.is_liquidated == true`，本 tick 不再执行任何交易，直接返回归零空仓快照（`timestamp = targets.next_timestamp`、`leverage = targets.leverage`、`is_liquidated = true`、`order_infos` 为空），以保证回测快照数量与时间序列一致。
+/// 0. 若上期账户快照 `account.is_liquidated == true`，本 tick 不再执行任何交易，直接返回归零空仓快照（`timestamp = targets.next_timestamp`、`leverage = 0`、`is_liquidated = true`、`order_infos` 为空），以保证回测快照数量与时间序列一致。
 /// 1. 校验 `targets.value` 无重复 `inst_id`，且上一 tick `account.positions` 中的活跃持仓均在本 tick 中结算。
 /// 2. 对每个 `PositionTarget` 调用 `calculate_one_instrument_one_tick` 得到成交量、成交价、`realized_pnl` 与 `commission`。
 /// 3. 调用 `update_position` 更新持仓与均价；持仓归零则不写入新快照，非零则写入 `new_positions`。
@@ -298,7 +298,7 @@ fn calculate_one_tick(
                 commission: Decimal::ZERO,
                 margin_ratio: None,
                 trade_value: Decimal::ZERO,
-                leverage: targets.leverage,
+                leverage: Decimal::ZERO,
                 positions: HashMap::new(),
                 is_liquidated: true,
             },
@@ -1439,5 +1439,115 @@ mod tests {
         assert_eq!(result.account_snapshot.commission, Decimal::from(10));
         assert_eq!(result.account_snapshot.trade_value, Decimal::from(10000));
         assert_eq!(result.order_infos.len(), 1);
+    }
+
+    // 测试目的：验证账户已爆仓后，后续 tick 调用 one_tick 不再下单且全部数值字段保持为零，仅推进时间戳以保持快照数量一致。
+    // 准备数据：已爆仓账户快照（is_liquidated=true、余额为 0、空仓）与正常目标仓位（timestamp=3000、next_timestamp=4000、leverage=5、目标 10）。
+    // 初始条件、过程与预期输出：调用 one_tick 后，is_liquidated=true、timestamp=4000、wallet_balance/margin_balance/realized_pnl/funding_fee/unrealized_pnl/commission/trade_value/leverage 均为 0，margin_ratio=None，positions 和 order_infos 均为空。
+    #[test]
+    fn keeps_zero_snapshot_on_subsequent_ticks_after_liquidation() {
+        // 构造已爆仓的上期账户快照与包含正常目标仓位的下期输入。
+        let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
+        instruments.insert(7, instrument(Decimal::from(5), dec!(0.1)));
+        let mut account = account_snapshot(3000, Decimal::ZERO, HashMap::new());
+        account.is_liquidated = true;
+        let targets = TimestampPositionTarget {
+            timestamp: 3000,
+            next_timestamp: 4000,
+            leverage: Decimal::from(5),
+            value: vec![PositionTarget {
+                inst_id: 7,
+                position_target: Decimal::from(10),
+                close: Decimal::from(100),
+                trade_price: Some(Decimal::from(100)),
+                next_close: Some(Decimal::from(110)),
+                funding_fee: Some(dec!(0.01)),
+            }],
+        };
+
+        // 执行后续 tick 结算并校验所有数值字段均保持为零且不产生任何订单。
+        let result = AmountCalculator::new(backtest_config(dec!(0.001)))
+            .one_tick(&targets, &account, &instruments)
+            .unwrap();
+        assert!(result.account_snapshot.is_liquidated);
+        assert_eq!(result.account_snapshot.timestamp, 4000);
+        assert_eq!(result.account_snapshot.wallet_balance, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.margin_balance, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.realized_pnl, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.funding_fee, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.unrealized_pnl, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.commission, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.trade_value, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.leverage, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.margin_ratio, None);
+        assert!(result.account_snapshot.positions.is_empty());
+        assert!(result.order_infos.is_empty());
+    }
+
+    // 测试目的：验证行情大幅反向跳空导致穿仓（margin_balance < 0）时触发爆仓，余额与持仓同样清零而不保留负权益。
+    // 准备数据：BacktestConfig(c_rate=0.001, min_margin_ratio=0.01)，初始钱包 1000，以 100 开多 100 份，下期收盘跌至 80（浮亏 -2000）。
+    // 初始条件、过程与预期输出：爆仓前 margin_balance=-1010<0，触发爆仓后 is_liquidated=true、wallet_balance=0、margin_balance=0、unrealized_pnl=0、margin_ratio=None、positions 为空。
+    #[test]
+    fn liquidates_and_zeroes_account_when_loss_exceeds_wallet_balance() {
+        // 准备初始账户、回测配置与触发穿仓的大幅下跌行情输入。
+        let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
+        instruments.insert(7, instrument(Decimal::from(5), dec!(0.1)));
+        let config = BacktestConfig::new(dec!(0.001), dec!(0.01));
+        let account = account_snapshot(1000, Decimal::from(1000), HashMap::new());
+        let targets = TimestampPositionTarget {
+            timestamp: 2000,
+            next_timestamp: 3000,
+            leverage: Decimal::from(10),
+            value: vec![PositionTarget {
+                inst_id: 7,
+                position_target: Decimal::from(100),
+                close: Decimal::from(100),
+                trade_price: Some(Decimal::from(100)),
+                next_close: Some(Decimal::from(80)),
+                funding_fee: None,
+            }],
+        };
+
+        // 执行单 tick 结算并校验穿仓后账户权益与持仓归零。
+        let result = AmountCalculator::new(config).one_tick(&targets, &account, &instruments).unwrap();
+        assert!(result.account_snapshot.is_liquidated);
+        assert_eq!(result.account_snapshot.wallet_balance, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.margin_balance, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.unrealized_pnl, Decimal::ZERO);
+        assert_eq!(result.account_snapshot.margin_ratio, None);
+        assert!(result.account_snapshot.positions.is_empty());
+    }
+
+    // 测试目的：验证 margin_ratio 恰好等于 min_margin_ratio 临界值时不触发爆仓，仅在严格小于阈值时触发。
+    // 准备数据：BacktestConfig(c_rate=0, min_margin_ratio=0.1)，初始钱包 1000，以 100 买入 100 份（持仓价值 10000，margin_ratio 恰好为 0.1）。
+    // 初始条件、过程与预期输出：is_liquidated=false，wallet_balance=1000、margin_balance=1000、margin_ratio=Some(0.1)、保留 1 个活跃持仓。
+    #[test]
+    fn does_not_liquidate_when_margin_ratio_equals_min_margin_ratio() {
+        // 准备零手续费配置与保证金率恰好等于阈值 0.1 的目标仓位输入。
+        let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
+        instruments.insert(7, instrument(Decimal::from(5), dec!(0.1)));
+        let config = BacktestConfig::new(Decimal::ZERO, dec!(0.1));
+        let account = account_snapshot(1000, Decimal::from(1000), HashMap::new());
+        let targets = TimestampPositionTarget {
+            timestamp: 2000,
+            next_timestamp: 3000,
+            leverage: Decimal::from(10),
+            value: vec![PositionTarget {
+                inst_id: 7,
+                position_target: Decimal::from(100),
+                close: Decimal::from(100),
+                trade_price: Some(Decimal::from(100)),
+                next_close: Some(Decimal::from(100)),
+                funding_fee: None,
+            }],
+        };
+
+        // 执行单 tick 结算并校验临界值不爆仓。
+        let result = AmountCalculator::new(config).one_tick(&targets, &account, &instruments).unwrap();
+        assert!(!result.account_snapshot.is_liquidated);
+        assert_eq!(result.account_snapshot.wallet_balance, Decimal::from(1000));
+        assert_eq!(result.account_snapshot.margin_balance, Decimal::from(1000));
+        assert_eq!(result.account_snapshot.margin_ratio, Some(dec!(0.1)));
+        assert_eq!(result.account_snapshot.positions.len(), 1);
     }
 }

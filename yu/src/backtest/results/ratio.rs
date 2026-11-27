@@ -14,11 +14,14 @@
 //!
 
 use crate::backtest::core::ReturnCalculateTrait;
-use crate::backtest::results::models::{AccountSnapshot, BacktestPosition, BacktestResult};
+use crate::backtest::results::amount::OneTickAmountCalculator;
+use crate::backtest::results::models::{AccountSnapshot, BacktestResult, LeverageCalculator, PositionTarget, TimestampPositionTarget};
 use crate::errors::YuError;
 use crate::models::BacktestInst;
+use li::tools::time::UnixTimeStamp;
 use polars::prelude::{DataFrame, DataType, IntoLazy, JoinArgs, JoinType, NULL, SortMultipleOptions, col, lit};
-use std::collections::{HashMap, HashSet};
+use rust_decimal::prelude::FromPrimitive;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use yue::models::{Decimal, HistoryInterval};
 
 ///
@@ -256,29 +259,216 @@ fn validate_matched_market_data(joined: &DataFrame, expected_rows: usize) -> Res
     Ok(())
 }
 
-pub struct SequenceCalculateReturn {
-    tick_interval: HistoryInterval,
-    account: AccountSnapshot,
+/// 单个标的在某一时间点 K 线的基础行情缓存，用于补齐退池持仓的清仓目标。
+struct MarketBar {
+    /// 当期开盘价（对应上一周期的 `trade_price`）。
+    open: Option<Decimal>,
+    /// 当期收盘价（对应 `close` 与上一周期的 `next_close`）。
+    close: Option<Decimal>,
+    /// 当期结算资金费率（现货等一律为 `None`）。
+    funding_fee: Option<Decimal>,
 }
 
-impl SequenceCalculateReturn {
-    pub fn new(tick_interval: HistoryInterval, initial_account: AccountSnapshot) -> Self {
-        SequenceCalculateReturn {
-            tick_interval,
-            account: initial_account,
-        }
+/// 将 `f64` 转换为 `Decimal`。
+///
+/// # 参数与中间值
+/// - `value`: 待转换浮点数。
+fn to_decimal(value: f64) -> Result<Decimal, YuError> {
+    Decimal::from_f64(value).ok_or_else(|| YuError::DataError(format!("invalid decimal: {value}")))
+}
+
+/// 从行情 DataFrame 构建 `(window_end, inst_id) -> MarketBar` 查找表与最大行情时间戳。
+///
+/// # 参数与中间值
+/// - `market_data`: K 线行情 DataFrame。
+/// - `window_ends` / `inst_ids` / `opens` / `closes` / `funding_fees`: 行情列视图。
+/// - `market_lookup`: 构建出的行情索引映射。
+/// - `max_ts`: 全市场行情最大时间戳。
+fn build_market_lookup(market_data: &DataFrame) -> Result<(HashMap<(UnixTimeStamp, u64), MarketBar>, Option<UnixTimeStamp>), YuError> {
+    // 提取键列、开收盘价与可选资金费率列。
+    let window_ends = market_data.column("window_end")?.i64()?;
+    let inst_ids = market_data.column("inst_id")?.i64()?;
+    let opens = market_data.column("open")?.f64()?;
+    let closes = market_data.column("close")?.f64()?;
+    let funding_fees = market_data
+        .column("funding_fee")
+        .or_else(|_| market_data.column("funding_rate"))
+        .ok()
+        .map(|col| col.f64())
+        .transpose()?;
+
+    // 逐行收集正有限开/收盘价与有限资金费率，并更新全局最大时间戳。
+    let mut market_lookup = HashMap::with_capacity(market_data.height());
+    let mut max_ts: Option<UnixTimeStamp> = None;
+    for row in 0..market_data.height() {
+        let ts = u64::try_from(
+            window_ends
+                .get(row)
+                .ok_or_else(|| YuError::DataError(format!("null window_end at row {row}")))?,
+        )
+        .map_err(|_| YuError::DataError(format!("negative window_end at row {row}")))?;
+        let inst_id = u64::try_from(
+            inst_ids
+                .get(row)
+                .ok_or_else(|| YuError::DataError(format!("null inst_id at row {row}")))?,
+        )
+        .map_err(|_| YuError::DataError(format!("negative inst_id at row {row}")))?;
+        max_ts = Some(max_ts.map_or(ts, |cur| cur.max(ts)));
+
+        let open = opens.get(row).filter(|p| p.is_finite() && *p > 0.0).map(to_decimal).transpose()?;
+        let close = closes.get(row).filter(|p| p.is_finite() && *p > 0.0).map(to_decimal).transpose()?;
+        let funding_fee = funding_fees
+            .and_then(|c| c.get(row))
+            .filter(|r| r.is_finite())
+            .map(to_decimal)
+            .transpose()?;
+        market_lookup.insert((ts, inst_id), MarketBar { open, close, funding_fee });
     }
+
+    Ok((market_lookup, max_ts))
 }
 
-impl ReturnCalculateTrait for SequenceCalculateReturn {}
+/// 将匹配好行情的 DataFrame 按时间戳升序分组为 `TimestampPositionTarget` 列表。
+/// 注意：返回项中的 `PositionTarget.position_target` 暂存原始 `position_ratio`，待逐 tick 确定杠杆后在 `BatchCalculateReturn::calculate` 中原地换算为数量。
+///
+/// # 参数与中间值
+/// - `df`: `match_position_market_data` 返回的 DataFrame。
+/// - `interval_ms`: 单个 tick 的毫秒步长，用于生成 `next_timestamp`。
+/// - `timestamps` / `inst_ids` / `ratios` / `closes` / `trade_prices` / `next_closes` / `funding_fees`: 各目标列视图。
+/// - `grouped`: 按信号时间戳升序分组的 `PositionTarget` 临时映射。
+fn group_ratio_targets(df: &DataFrame, interval_ms: UnixTimeStamp) -> Result<Vec<TimestampPositionTarget>, YuError> {
+    // 提取合并表各目标列。
+    let timestamps = df.column("timestamp")?.i64()?;
+    let inst_ids = df.column("inst_id")?.i64()?;
+    let ratios = df.column("position_ratio")?.f64()?;
+    let closes = df.column("close")?.f64()?;
+    let trade_prices = df.column("trade_price")?.f64()?;
+    let next_closes = df.column("next_close")?.f64()?;
+    let funding_fees = df.column("funding_fee")?.f64()?;
 
+    // 逐行解析并按时间戳归组（position_target 暂存 position_ratio）。
+    let mut grouped: BTreeMap<UnixTimeStamp, Vec<PositionTarget>> = BTreeMap::new();
+    for row in 0..df.height() {
+        let ts = u64::try_from(
+            timestamps
+                .get(row)
+                .ok_or_else(|| YuError::DataError(format!("null timestamp at row {row}")))?,
+        )
+        .map_err(|_| YuError::DataError(format!("negative timestamp at row {row}")))?;
+        let inst_id = u64::try_from(
+            inst_ids
+                .get(row)
+                .ok_or_else(|| YuError::DataError(format!("null inst_id at row {row}")))?,
+        )
+        .map_err(|_| YuError::DataError(format!("negative inst_id at row {row}")))?;
+        grouped.entry(ts).or_default().push(PositionTarget {
+            inst_id,
+            position_target: to_decimal(
+                ratios
+                    .get(row)
+                    .ok_or_else(|| YuError::DataError(format!("null position_ratio at row {row}")))?,
+            )?,
+            close: to_decimal(closes.get(row).ok_or_else(|| YuError::DataError(format!("null close at row {row}")))?)?,
+            trade_price: trade_prices.get(row).map(to_decimal).transpose()?,
+            next_close: next_closes.get(row).map(to_decimal).transpose()?,
+            funding_fee: funding_fees.get(row).map(to_decimal).transpose()?,
+        });
+    }
+
+    // 组装为有序 TimestampPositionTarget 列表（leverage 占位 0，待每期动态计算后回填）。
+    grouped
+        .into_iter()
+        .map(|(timestamp, value)| {
+            let next_timestamp = timestamp
+                .checked_add(interval_ms)
+                .ok_or_else(|| YuError::DataError("next_timestamp overflow".to_string()))?;
+            Ok(TimestampPositionTarget {
+                timestamp,
+                next_timestamp,
+                leverage: Decimal::ZERO,
+                value,
+            })
+        })
+        .collect()
+}
+
+/// 为本期退出选股池的活跃持仓补齐 `position_target = 0` 清仓目标，满足 `one_tick` 全量持仓校验。
+///
+/// # 参数与中间值
+/// - `tick`: 当前周期的目标输入（原地追加缺失活跃持仓）。
+/// - `account`: 交易前账户快照。
+/// - `market_lookup`: 行情索引表。
+/// - `present`: 本期目标已覆盖的 `inst_id` 集合。
+/// - `missing`: 需补齐清仓的活跃 `inst_id` 升序列表。
+fn fill_exit_targets(
+    tick: &mut TimestampPositionTarget,
+    account: &AccountSnapshot,
+    market_lookup: &HashMap<(UnixTimeStamp, u64), MarketBar>,
+) -> Result<(), YuError> {
+    if account.is_liquidated || account.positions.is_empty() {
+        return Ok(());
+    }
+
+    // 收集本期已有标的，筛选并排序上期活跃但本期未出现的退池标的。
+    let present: HashSet<u64> = tick.value.iter().map(|item| item.inst_id).collect();
+    let mut missing: Vec<u64> = account
+        .positions
+        .iter()
+        .filter(|(id, pos)| !pos.position.is_zero() && !present.contains(id))
+        .map(|(&id, _)| id)
+        .collect();
+    missing.sort_unstable();
+
+    // 查出退池标的当前 close 与下期行情，生成零目标清仓项。
+    for inst_id in missing {
+        let close = market_lookup.get(&(tick.timestamp, inst_id)).and_then(|bar| bar.close).ok_or_else(|| {
+            YuError::DataError(format!(
+                "market close not found for active position inst_id {inst_id} at {}",
+                tick.timestamp
+            ))
+        })?;
+        let next_bar = market_lookup.get(&(tick.next_timestamp, inst_id));
+        tick.value.push(PositionTarget {
+            inst_id,
+            position_target: Decimal::ZERO,
+            close,
+            trade_price: next_bar.and_then(|bar| bar.open),
+            next_close: next_bar.and_then(|bar| bar.close),
+            funding_fee: next_bar.and_then(|bar| bar.funding_fee),
+        });
+    }
+
+    Ok(())
+}
+
+/// 批量模式仓位比例收益计算器，内部复用 `match_position_market_data` 与 `OneTickAmountCalculator` 逐周期推进结算。
 pub struct BatchCalculateReturn {
-    position_state: HashMap<u64, BacktestPosition>, // inst_id -> position
+    /// 每个 tick 的时间间隔。
     tick_interval: HistoryInterval,
-    instruments: HashMap<u64, BacktestInst>, // inst_id -> instrument
+    /// 合约基础信息映射。
+    instruments: HashMap<u64, BacktestInst>,
+    /// 单 tick 数量级结算计算器。
+    amount_calculator: OneTickAmountCalculator,
+    /// 杠杆计算器。
+    leverage_calculator: LeverageCalculator,
 }
 
 impl BatchCalculateReturn {
+    /// 创建批量模式仓位比例收益计算器。
+    pub fn new(
+        tick_interval: HistoryInterval,
+        instruments: HashMap<u64, BacktestInst>,
+        amount_calculator: OneTickAmountCalculator,
+        leverage_calculator: LeverageCalculator,
+    ) -> Self {
+        BatchCalculateReturn {
+            tick_interval,
+            instruments,
+            amount_calculator,
+            leverage_calculator,
+        }
+    }
+
     /// # 参数
     /// ## position_data:
     /// DataFrame, 包含了每个时间点的仓位信息，包含了timestamp, inst_id, position_ratio, direction等字段
@@ -310,11 +500,86 @@ impl BatchCalculateReturn {
     /// 5. 组合成BacktestResult返回
     ///
     ///
-    fn calculate(&self, initial_amount: Decimal, position_data: &DataFrame, market_data: &DataFrame) -> Result<BacktestResult, YuError> {
-        let position_with_market = match_position_market_data(&position_data, &market_data, &self.tick_interval)?;
+    /// # 实现说明（补充）
+    /// - `account_history` 第 0 条记录首个信号时间戳的初始快照，末尾缺少下一根 K 线的信号跳过不送入 `one_tick`。
+    /// - `group_ratio_targets` 直接构造 `Vec<TimestampPositionTarget>`（暂存 `position_ratio`），循环内原地按当期杠杆与资金折算为数量后直接送入 `one_tick`。
+    ///
+    /// # 参数与中间值
+    /// - `initial_amount`: 初始钱包资金（必须为正）。
+    /// - `position_data` / `market_data`: 仓位比例表与 K 线行情表。
+    /// - `position_with_market`: 匹配两期行情后的 DataFrame。
+    /// - `market_lookup` / `max_ts`: 全市场行情索引及最大行情时间戳。
+    /// - `ticks`: 按信号时间戳升序排列的 `TimestampPositionTarget` 列表。
+    /// - `first_ts`: 首个信号时间戳。
+    /// - `account_history` / `order_infos`: 账户快照历史与订单明细列表。
+    /// - `tick` / `current_account` / `leverage` / `all_trade_usdt` / `tick_result`: 单周期迭代、杠杆换算与结算结果变量。
+    pub fn calculate(&self, initial_amount: Decimal, position_data: &DataFrame, market_data: &DataFrame) -> Result<BacktestResult, YuError> {
+        // 校验初始资金并完成仓位与前后两期行情匹配。
+        if initial_amount <= Decimal::ZERO {
+            return Err(YuError::DataError("initial_amount must be positive".to_string()));
+        }
+        let position_with_market = match_position_market_data(position_data, market_data, &self.tick_interval)?;
+        if position_with_market.height() == 0 {
+            return Ok(BacktestResult {
+                account_history: vec![],
+                order_infos: vec![],
+            });
+        }
+
+        // 构建行情索引、按时间生成 TimestampPositionTarget 列表并写入第 0 条初始快照。
+        let (market_lookup, max_ts) = build_market_lookup(market_data)?;
+        let ticks = group_ratio_targets(&position_with_market, self.tick_interval.to_milliseconds())?;
+        let first_ts = ticks
+            .first()
+            .ok_or_else(|| YuError::DataError("no timestamps found in position data".to_string()))?
+            .timestamp;
+        let mut account_history = vec![AccountSnapshot {
+            timestamp: first_ts,
+            wallet_balance: initial_amount,
+            margin_balance: initial_amount,
+            realized_pnl: Decimal::ZERO,
+            funding_fee: Decimal::ZERO,
+            unrealized_pnl: Decimal::ZERO,
+            commission: Decimal::ZERO,
+            margin_ratio: None,
+            trade_value: Decimal::ZERO,
+            leverage: Decimal::ZERO,
+            positions: HashMap::new(),
+            is_liquidated: false,
+        }];
+        let mut order_infos = Vec::new();
+
+        // 逐周期推进：计算杠杆并在原地把仓位比例换算为目标数量，补齐退池持仓后直接调用 one_tick。
+        for mut tick in ticks {
+            if max_ts.is_none_or(|max| tick.next_timestamp > max) {
+                continue;
+            }
+            let current_account = account_history.last().expect("account_history always contains initial snapshot");
+            let leverage = self.leverage_calculator.cal_leverage(&account_history, tick.timestamp)?;
+            if leverage < Decimal::ZERO {
+                return Err(YuError::DataError("leverage must be non-negative".to_string()));
+            }
+            tick.leverage = leverage;
+
+            // 将暂存的 position_ratio 原地替换为绝对目标数量，并补齐退池清仓标的。
+            let all_trade_usdt = current_account.wallet_balance * leverage;
+            for item in &mut tick.value {
+                if item.close <= Decimal::ZERO {
+                    return Err(YuError::DataError(format!("close must be positive for inst_id {}", item.inst_id)));
+                }
+                item.position_target = all_trade_usdt * item.position_target / item.close;
+            }
+            fill_exit_targets(&mut tick, current_account, &market_lookup)?;
+
+            // 调用 OneTickAmountCalculator 完成单周期结算并累积历史快照与订单。
+            let tick_result = self.amount_calculator.one_tick(&tick, current_account, &self.instruments)?;
+            account_history.push(tick_result.account_snapshot);
+            order_infos.extend(tick_result.order_infos);
+        }
+
         Ok(BacktestResult {
-            account_history: vec![],
-            order_infos: vec![],
+            account_history,
+            order_infos,
         })
     }
 }
@@ -432,5 +697,257 @@ mod tests {
         assert_eq!(matched.column("trade_price").unwrap().f64().unwrap().get(0), None);
         assert_eq!(matched.column("next_close").unwrap().f64().unwrap().get(0), None);
         assert_eq!(matched.column("funding_fee").unwrap().f64().unwrap().get(0), None);
+    }
+
+    use crate::backtest::models::BacktestConfig;
+    use crate::backtest::results::amount::new_one_tick_amount_calculator;
+    use crate::backtest::results::models::{MockLeverageCalculatorTrait, OrderReason, new_static_leverage};
+    use crate::models::BacktestInstTrait;
+    use rust_decimal::dec;
+    use std::sync::Arc;
+
+    struct TestInstrument(u64);
+
+    impl BacktestInstTrait for TestInstrument {
+        fn inst_id(&self) -> u64 {
+            self.0
+        }
+        fn symbol(&self) -> &str {
+            "BTCUSDT"
+        }
+        fn status(&self) -> &str {
+            "TRADING"
+        }
+        fn base_asset(&self) -> &str {
+            "BTC"
+        }
+        fn quote_asset(&self) -> &str {
+            "USDT"
+        }
+        fn instrument_type(&self) -> &str {
+            "binance_SWAP"
+        }
+        fn min_trade_size(&self) -> Decimal {
+            Decimal::from(5)
+        }
+        fn min_trade_quantity(&self) -> Decimal {
+            dec!(0.1)
+        }
+        fn tick_size(&self) -> Decimal {
+            dec!(0.01)
+        }
+    }
+
+    fn test_instruments(ids: &[u64]) -> HashMap<u64, BacktestInst> {
+        ids.iter().map(|&id| (id, Box::new(TestInstrument(id)) as BacktestInst)).collect()
+    }
+
+    fn pos_df(rows: &[(i64, i64, f64)]) -> DataFrame {
+        DataFrame::new(vec![
+            Series::new("timestamp".into(), rows.iter().map(|r| r.0).collect::<Vec<_>>()).into(),
+            Series::new("inst_id".into(), rows.iter().map(|r| r.1).collect::<Vec<_>>()).into(),
+            Series::new("position_ratio".into(), rows.iter().map(|r| r.2).collect::<Vec<_>>()).into(),
+        ])
+        .unwrap()
+    }
+
+    fn kline_df(rows: &[(i64, i64, f64, f64, Option<f64>)]) -> DataFrame {
+        let mut cols = vec![
+            Series::new("window_end".into(), rows.iter().map(|r| r.0).collect::<Vec<_>>()).into(),
+            Series::new("inst_id".into(), rows.iter().map(|r| r.1).collect::<Vec<_>>()).into(),
+            Series::new("open".into(), rows.iter().map(|r| r.2).collect::<Vec<_>>()).into(),
+            Series::new("close".into(), rows.iter().map(|r| r.3).collect::<Vec<_>>()).into(),
+        ];
+        if rows.iter().any(|r| r.4.is_some()) {
+            cols.push(Series::new("funding_rate".into(), rows.iter().map(|r| r.4).collect::<Vec<_>>()).into());
+        }
+        DataFrame::new(cols).unwrap()
+    }
+
+    // 测试目的：验证动态杠杆业务场景：BatchCalculateReturn 在净值回撤后读取完整历史快照曲线下调杠杆并按新资金缩减持仓。
+    // 准备数据：3 小时、单标的 1001，初始 10000；动态杠杆在余额 >= 10000 时给 2 倍、扣手续费回撤后降为 1 倍，比例恒为 0.5（价格恒定 100）。
+    // 初始条件、过程与预期输出：第 1 期 2 倍建仓 100@100（余额降至 9990）；第 2 期动态降至 1 倍并减仓至 50@100，历史共 3 条快照。
+    #[test]
+    fn batch_dynamic_leverage_adjusts_position_from_account_history() {
+        let mut mock_lev = MockLeverageCalculatorTrait::new();
+        mock_lev.expect_cal_leverage().times(2).returning(|history, ts| {
+            let wallet = history.last().unwrap().wallet_balance;
+            assert_eq!(history.len(), if ts == 3_600_000 { 1 } else { 2 });
+            Ok(if wallet >= Decimal::from(10000) {
+                Decimal::from(2)
+            } else {
+                Decimal::ONE
+            })
+        });
+        let pos = pos_df(&[(3_600_000, 1001, 0.5), (7_200_000, 1001, 0.5), (10_800_000, 1001, 0.5)]);
+        let kline = kline_df(&[
+            (3_600_000, 1001, 100.0, 100.0, None),
+            (7_200_000, 1001, 100.0, 100.0, None),
+            (10_800_000, 1001, 100.0, 100.0, None),
+        ]);
+        let calc = BatchCalculateReturn::new(
+            HistoryInterval::OneHour,
+            test_instruments(&[1001]),
+            new_one_tick_amount_calculator(BacktestConfig::new(dec!(0.001), dec!(0.01))),
+            Arc::new(mock_lev),
+        );
+
+        let res = calc.calculate(Decimal::from(10000), &pos, &kline).unwrap();
+
+        assert_eq!(res.account_history.len(), 3);
+        assert_eq!(res.account_history[1].positions[&1001].position, Decimal::from(100));
+        assert_eq!(res.account_history[2].leverage, Decimal::ONE);
+        assert_eq!(res.account_history[2].positions[&1001].position, Decimal::from(50));
+    }
+
+    // 测试目的：验证多空选币轮动业务场景：调仓、退池标的自动补齐清仓、新选入标的开仓，并跳过末尾无下期行情信号。
+    // 准备数据：3 小时、3 标的（1001/1002/1003），第 1 期 1001(+0.5)/1002(-0.5)，第 2 期 1001(+0.3)/1003(+0.5) 且 1002 退池。
+    // 初始条件、过程与预期输出：共 3 条快照、5 笔订单；1002 自动以 +50 买平退出，1001 调仓至 27.2@100，1003 开仓 99.9@50。
+    #[test]
+    fn batch_rotates_long_short_portfolio_and_closes_dropped_positions() {
+        let pos = pos_df(&[
+            (3_600_000, 1001, 0.5),
+            (3_600_000, 1002, -0.5),
+            (7_200_000, 1001, 0.3),
+            (7_200_000, 1003, 0.5),
+            (10_800_000, 1001, 0.3),
+            (10_800_000, 1003, 0.5),
+        ]);
+        let kline = kline_df(&[
+            (3_600_000, 1001, 100.0, 100.0, None),
+            (3_600_000, 1002, 100.0, 100.0, None),
+            (3_600_000, 1003, 50.0, 50.0, None),
+            (7_200_000, 1001, 100.0, 110.0, None),
+            (7_200_000, 1002, 100.0, 100.0, None),
+            (7_200_000, 1003, 50.0, 50.0, None),
+            (10_800_000, 1001, 110.0, 120.0, None),
+            (10_800_000, 1002, 100.0, 100.0, None),
+            (10_800_000, 1003, 50.0, 55.0, None),
+        ]);
+        let calc = BatchCalculateReturn::new(
+            HistoryInterval::OneHour,
+            test_instruments(&[1001, 1002, 1003]),
+            new_one_tick_amount_calculator(BacktestConfig::new(dec!(0.001), dec!(0.01))),
+            new_static_leverage(Decimal::ONE),
+        );
+
+        let res = calc.calculate(Decimal::from(10000), &pos, &kline).unwrap();
+
+        assert_eq!(res.account_history.len(), 3);
+        assert_eq!(res.account_history[1].positions[&1002].position, Decimal::from(-50));
+        assert!(!res.account_history[2].positions.contains_key(&1002));
+        assert_eq!(res.account_history[2].positions[&1001].position, dec!(27.2));
+        assert_eq!(res.account_history[2].positions[&1003].position, dec!(99.9));
+        assert_eq!(res.order_infos.len(), 5);
+    }
+
+    // 测试目的：验证中途单合约下架强平业务场景：下架标的按当期 close 强平退出，其余标的继续正常持有。
+    // 准备数据：3 小时、标的 1001 与 1002，第 3 个时间点 1002 缺失行情（下架），1001 行情完整。
+    // 初始条件、过程与预期输出：第 2 期结算时 1002 生成成交价 95、数量 -50 的 PositionChange 强平单并清空持仓，1001 保持持仓。
+    #[test]
+    fn batch_force_closes_delisted_instrument_while_continuing_other_positions() {
+        let pos = pos_df(&[
+            (3_600_000, 1001, 0.5),
+            (3_600_000, 1002, 0.5),
+            (7_200_000, 1001, 0.5),
+            (7_200_000, 1002, 0.5),
+            (10_800_000, 1001, 0.5),
+        ]);
+        let kline = kline_df(&[
+            (3_600_000, 1001, 100.0, 100.0, None),
+            (3_600_000, 1002, 100.0, 100.0, None),
+            (7_200_000, 1001, 100.0, 105.0, None),
+            (7_200_000, 1002, 100.0, 95.0, None),
+            (10_800_000, 1001, 105.0, 110.0, None),
+        ]);
+        let calc = BatchCalculateReturn::new(
+            HistoryInterval::OneHour,
+            test_instruments(&[1001, 1002]),
+            new_one_tick_amount_calculator(BacktestConfig::new(dec!(0.001), dec!(0.01))),
+            new_static_leverage(Decimal::ONE),
+        );
+
+        let res = calc.calculate(Decimal::from(10000), &pos, &kline).unwrap();
+
+        assert_eq!(res.account_history.len(), 3);
+        assert!(res.account_history[2].positions.contains_key(&1001));
+        assert!(!res.account_history[2].positions.contains_key(&1002));
+        assert!(res.order_infos.iter().any(|o| {
+            o.inst_id == 1002
+                && o.order_amount == Decimal::from(-50)
+                && o.entry_price == Decimal::from(95)
+                && o.order_reason == OrderReason::PositionChange
+        }));
+    }
+
+    // 测试目的：验证中途爆仓业务场景：触发爆仓后，之后剩余周期全部记为零并保持快照数量与时间序列一致。
+    // 准备数据：4 小时满仓 10 倍杠杆信号，第 1 期下跌至 91 触发爆仓（min_margin_ratio=0.1），后续两期价格回升。
+    // 初始条件、过程与预期输出：返回 4 条对齐快照，第 2 条起 is_liquidated=true 且第 3/4 条全字段为零、无新订单。
+    #[test]
+    fn batch_liquidates_mid_backtest_and_keeps_all_zero_snapshots_for_remaining_ticks() {
+        let pos = pos_df(&[
+            (3_600_000, 1001, 1.0),
+            (7_200_000, 1001, 1.0),
+            (10_800_000, 1001, 1.0),
+            (14_400_000, 1001, 1.0),
+        ]);
+        let kline = kline_df(&[
+            (3_600_000, 1001, 100.0, 100.0, None),
+            (7_200_000, 1001, 100.0, 91.0, None),
+            (10_800_000, 1001, 91.0, 95.0, None),
+            (14_400_000, 1001, 95.0, 100.0, None),
+        ]);
+        let calc = BatchCalculateReturn::new(
+            HistoryInterval::OneHour,
+            test_instruments(&[1001]),
+            new_one_tick_amount_calculator(BacktestConfig::new(dec!(0.001), dec!(0.1))),
+            new_static_leverage(Decimal::from(10)),
+        );
+
+        let res = calc.calculate(Decimal::from(1000), &pos, &kline).unwrap();
+
+        assert_eq!(res.account_history.len(), 4);
+        assert!(!res.account_history[0].is_liquidated);
+        assert!(res.account_history[1].is_liquidated);
+        for snap in &res.account_history[2..] {
+            assert!(snap.is_liquidated && snap.positions.is_empty() && snap.margin_ratio.is_none());
+            assert_eq!(snap.wallet_balance, Decimal::ZERO);
+            assert_eq!(snap.margin_balance, Decimal::ZERO);
+            assert_eq!(snap.realized_pnl, Decimal::ZERO);
+            assert_eq!(snap.funding_fee, Decimal::ZERO);
+            assert_eq!(snap.unrealized_pnl, Decimal::ZERO);
+            assert_eq!(snap.commission, Decimal::ZERO);
+            assert_eq!(snap.trade_value, Decimal::ZERO);
+            assert_eq!(snap.leverage, Decimal::ZERO);
+        }
+        assert_eq!(res.order_infos.len(), 1);
+    }
+
+    // 测试目的：验证持仓切换至全平观望业务场景：清仓后后续周期不再产生资金费与浮动盈亏。
+    // 准备数据：3 小时永续合约行情（funding_rate=0.01），第 1 期持仓 0.5，第 2 期调至 0.0。
+    // 初始条件、过程与预期输出：第 1 期资金费 -55；第 2 期清仓后 funding_fee=0、unrealized_pnl=0、margin_ratio=None、positions 为空。
+    #[test]
+    fn batch_exits_all_positions_to_flat_and_stops_funding_fee() {
+        let pos = pos_df(&[(3_600_000, 1001, 0.5), (7_200_000, 1001, 0.0), (10_800_000, 1001, 0.0)]);
+        let kline = kline_df(&[
+            (3_600_000, 1001, 100.0, 100.0, Some(0.01)),
+            (7_200_000, 1001, 100.0, 110.0, Some(0.01)),
+            (10_800_000, 1001, 110.0, 120.0, Some(0.01)),
+        ]);
+        let calc = BatchCalculateReturn::new(
+            HistoryInterval::OneHour,
+            test_instruments(&[1001]),
+            new_one_tick_amount_calculator(BacktestConfig::new(dec!(0.001), dec!(0.01))),
+            new_static_leverage(Decimal::ONE),
+        );
+
+        let res = calc.calculate(Decimal::from(10000), &pos, &kline).unwrap();
+
+        assert_eq!(res.account_history.len(), 3);
+        assert_eq!(res.account_history[1].funding_fee, Decimal::from(-55));
+        assert_eq!(res.account_history[2].funding_fee, Decimal::ZERO);
+        assert_eq!(res.account_history[2].unrealized_pnl, Decimal::ZERO);
+        assert_eq!(res.account_history[2].margin_ratio, None);
+        assert!(res.account_history[2].positions.is_empty());
     }
 }
