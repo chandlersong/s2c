@@ -16,6 +16,14 @@ use std::sync::OnceLock;
 
 pub async fn initial_grpc_client_tables(option_pool: Option<PgPool>) -> Result<(), YuError> {
     let pool = option_pool.unwrap_or_else(|| get_sync_client_pg_pool_sync().expect("get_sync_client_pg_pool failed"));
+
+    if let Err(e) = sqlx::query("CREATE EXTENSION IF NOT EXISTS timescaledb SCHEMA public;")
+        .execute(&pool)
+        .await
+    {
+        info!("可忽略错误：failed to create timescaledb extension: {}", e);
+    }
+
     for table in ALL_CLIENT_TABLES.iter() {
         let create_sql = table.create_table_statement();
         // execute the whole SQL blob (may contain multiple statements); simpler and avoids slicing lifetimes
