@@ -224,13 +224,16 @@ impl ClientHistoryServiceTrait for OkxKlineClientHistoryService {
             .await?
             .id;
 
-        let latest_timestamp = self.repository.find_latest_kline_timestamp_by_server_id(okx_instrument.server_id).await?;
+        let end_ms = self.interval.get_close_unix_ms(end_ms) - self.interval.to_milliseconds() - 1;
+        let latest_timestamp = self
+            .repository
+            .find_latest_kline_timestamp_by_server_id(okx_instrument.server_id, end_ms)
+            .await?;
         let start_ms = match latest_timestamp {
             Some(timestamp) => timestamp,
             None if okx_instrument.list_time > 0 => self.first_candle_timestamp(okx_instrument.list_time).saturating_sub(1),
             None => return Err(YuError::new("OKX instrument listing time is unavailable")),
         };
-        let end_ms = self.interval.get_close_unix_ms(end_ms);
         self.backfill_history(okx_instrument.server_id, local_inst_id, start_ms, end_ms).await
     }
 
@@ -360,7 +363,7 @@ impl ClientHistoryServiceTrait for OkxOptionSummaryClientHistoryService {
         let local_inst_id = self.resolve_local_instrument_id(&okx_instrument).await?;
         let latest_timestamp = self
             .repository
-            .find_latest_option_summary_timestamp_by_server_id(okx_instrument.server_id)
+            .find_latest_option_summary_timestamp_by_server_id(okx_instrument.server_id, end_ms)
             .await?;
         let start_ms = match latest_timestamp {
             Some(timestamp) => timestamp,
@@ -724,15 +727,15 @@ mod tests {
         let mut repository = MockClientOkxRepositoryTrait::new();
         repository
             .expect_find_latest_kline_timestamp_by_server_id()
-            .withf(|server_id| *server_id == 42)
-            .returning(|_| Ok(Some(120_000)));
+            .withf(|server_id, before| *server_id == 42 && *before == 179_999)
+            .returning(|_, _| Ok(Some(120_000)));
         let mut grpc_manager = MockGrpcChannelManagerTrait::new();
         grpc_manager
             .expect_sync_history()
             .withf(|request| {
                 request.inst_id == 42
                     && request.start_ms == 120_000
-                    && request.end_ms == 180_000
+                    && request.end_ms == 179_999
                     && request.history_type == HistoryType::OkxKline as i32
             })
             .returning(|_| Ok(empty_stream()));
@@ -745,7 +748,7 @@ mod tests {
             instrument_cache(Some((42, 7))),
         );
 
-        service.initial_data(server_instrument(42), 199_000).await.unwrap();
+        service.initial_data(server_instrument(42), 259_000).await.unwrap();
     }
 
     // 测试目的：验证本地不存在服务端 instrument 时会先创建 instrument，再初始化其 Kline 历史。
@@ -774,15 +777,15 @@ mod tests {
             .returning(|_| Ok(7));
         repository
             .expect_find_latest_kline_timestamp_by_server_id()
-            .withf(|server_id| *server_id == 42)
-            .returning(|_| Ok(None));
+            .withf(|server_id, before| *server_id == 42 && *before == 119_999)
+            .returning(|_, _| Ok(None));
         let mut grpc_manager = MockGrpcChannelManagerTrait::new();
         grpc_manager
             .expect_sync_history()
             .withf(|request| {
                 request.inst_id == 42
                     && request.start_ms == 59_999
-                    && request.end_ms == 180_000
+                    && request.end_ms == 119_999
                     && request.history_type == HistoryType::OkxKline as i32
             })
             .returning(|_| Ok(empty_stream()));
@@ -907,9 +910,9 @@ mod tests {
         let mut repository = MockClientOkxRepositoryTrait::new();
         repository
             .expect_find_latest_option_summary_timestamp_by_server_id()
-            .withf(|server_id| *server_id == 42)
+            .withf(|server_id, before| *server_id == 42 && *before == 200_000)
             .times(1)
-            .returning(|_| Ok(Some(120_000)));
+            .returning(|_, _| Ok(Some(120_000)));
 
         let mut batch_insert = MockPostgresqlBatchInsertTrait::<LocalOkxOptionSummaryPo>::new();
         batch_insert
@@ -961,9 +964,9 @@ mod tests {
             .returning(|_| Ok(7));
         repository
             .expect_find_latest_option_summary_timestamp_by_server_id()
-            .withf(|server_id| *server_id == 42)
+            .withf(|server_id, before| *server_id == 42 && *before == 200_000)
             .times(1)
-            .returning(|_| Ok(None));
+            .returning(|_, _| Ok(None));
 
         let mut grpc_manager = MockGrpcChannelManagerTrait::new();
         grpc_manager

@@ -15,7 +15,7 @@ use std::sync::{Arc, LazyLock};
 /// 然后经过测试，发觉比上限低一点，如果定格，容易被封
 pub static SPOT_RATE_PER_MINUTE: u32 = 2000;
 pub static SWAP_LIMITER_PER_MINUTE: u32 = 2000;
-pub static SWAP_FUNDING_PER_MINUTE: u32 = 90;
+pub static SWAP_FUNDING_PER_MINUTE: u32 = 60;
 
 pub static OPTION_LIMITER_PER_MINUTE: u32 = 400;
 

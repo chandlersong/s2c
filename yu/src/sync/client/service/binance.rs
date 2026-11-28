@@ -31,7 +31,7 @@ use log::{debug, error, trace, warn};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use yue::models::{DEFAULT_START_TIMESTAMP, HistoryInterval};
+use yue::models::{DEFAULT_START_TIMESTAMP, HistoryInterval, USDT_TEXT};
 
 type InstrumentCache = Arc<RwLock<HashMap<u64, LocalBinanceInstrumentPo>>>;
 
@@ -53,13 +53,13 @@ async fn find_local_instrument(
     Ok(instrument)
 }
 
-pub struct BinanceSpotClientInstrumentService {
+pub struct BinanceClientInstrumentService {
     history_services: HashMap<HistoryType, ClientHistoryService>,
     inst_cache: InstrumentCache,
     repository: ClientBinanceRepository,
 }
 
-impl BinanceSpotClientInstrumentService {
+impl BinanceClientInstrumentService {
     pub fn for_production() -> Result<ClientInstrumentService, YuError> {
         let pool = get_sync_client_pg_pool_sync()?;
         let repository = ClientBinanceRepositoryImpl::from_pool(pool.clone());
@@ -77,16 +77,12 @@ impl BinanceSpotClientInstrumentService {
         let swap_kline_service = BinanceSwapKlineClientHistoryService::for_production(repository.clone(), pool.clone(), inst_cache.clone());
         let swap_funding_rate_service =
             BinanceSwapFundingRateClientHistoryService::for_production(repository.clone(), pool.clone(), inst_cache.clone());
-        let swap_service: ClientHistoryService = Arc::new(BinanceSwapClientHistoryService {
-            kline: swap_kline_service,
-            funding_rate: swap_funding_rate_service.clone(),
-        });
         Ok(Arc::new(Self {
             history_services: HashMap::from([
                 (HistoryType::BinanceSpot, kline_service),
                 (HistoryType::BinanceTrade, trade_service),
                 (HistoryType::BinanceOrderBookSnapshot, order_book_snapshot_service),
-                (HistoryType::BinanceSwap, swap_service),
+                (HistoryType::BinanceSwap, swap_kline_service),
                 (HistoryType::BinanceSwapFundingRate, swap_funding_rate_service),
             ]),
             inst_cache,
@@ -96,7 +92,7 @@ impl BinanceSpotClientInstrumentService {
 }
 
 #[async_trait]
-impl ClientInstrumentServiceTrait for BinanceSpotClientInstrumentService {
+impl ClientInstrumentServiceTrait for BinanceClientInstrumentService {
     async fn initial_data(&self, instrument: Instrument, end_ms: UnixTimeStamp) -> Result<(), YuError> {
         let Some(instrument::Payload::Binance(binance_instrument)) = instrument.payload.as_ref() else {
             return Err(YuError::new("instrument payload is not a Binance instrument"));
@@ -429,7 +425,7 @@ impl ClientHistoryServiceTrait for BinanceOptionKlineClientHistoryService {
         let end_ms = self.interval.get_close_unix_ms(end_ms);
         let start_ms = self
             .repository
-            .find_latest_kline_timestamp_by_server_id(option_instrument.server_id)
+            .find_latest_kline_timestamp_by_server_id(option_instrument.server_id, end_ms)
             .await?
             .unwrap_or_else(|| {
                 self.interval
@@ -580,7 +576,7 @@ impl ClientHistoryServiceTrait for BinanceOptionMarketPriceClientHistoryService 
 
         let start_ms = self
             .repository
-            .find_latest_market_price_timestamp_by_server_id(option_instrument.server_id)
+            .find_latest_market_price_timestamp_by_server_id(option_instrument.server_id, end_ms - 1)
             .await?
             .unwrap_or_else(|| end_ms.saturating_sub(self.data_retention_ms).saturating_sub(1));
         self.backfill_history(option_instrument.server_id, local_instrument.id, start_ms, end_ms)
@@ -596,7 +592,7 @@ impl ClientHistoryServiceTrait for BinanceOptionMarketPriceClientHistoryService 
             }
             let start_ms = self
                 .repository
-                .find_latest_market_price_timestamp_by_server_id(instrument.server_id)
+                .find_latest_market_price_timestamp_by_server_id(instrument.server_id, end_ms - 1)
                 .await?
                 .unwrap_or_else(|| end_ms.saturating_sub(self.data_retention_ms).saturating_sub(1));
             if let Err(error) = self.backfill_history(instrument.server_id, instrument.id, start_ms, end_ms).await {
@@ -723,11 +719,15 @@ impl ClientHistoryServiceTrait for BinanceSwapKlineClientHistoryService {
             return Ok(());
         };
 
-        let local_inst_id = local_instrument.id;
+        if local_instrument.quote_asset != USDT_TEXT {
+            return Ok(());
+        }
 
+        let local_inst_id = local_instrument.id;
+        let end_ms = self.interval.get_close_unix_ms(end_ms) - self.interval.to_milliseconds() - 1;
         let start_ms = match self
             .repository
-            .find_latest_swap_kline_timestamp_by_server_id(binance_instrument.server_id)
+            .find_latest_swap_kline_timestamp_by_server_id(binance_instrument.server_id, end_ms)
             .await?
         {
             Some(timestamp) => timestamp.saturating_add(1),
@@ -738,7 +738,7 @@ impl ClientHistoryServiceTrait for BinanceSwapKlineClientHistoryService {
                 self.first_candle_timestamp(on_board_time)
             }
         };
-        let end_ms = self.interval.get_close_unix_ms(end_ms);
+
         self.backfill_history(binance_instrument.server_id, local_inst_id, start_ms, end_ms).await
     }
 
@@ -791,31 +791,6 @@ impl ClientHistoryServiceTrait for BinanceSwapKlineClientHistoryService {
         let local_inst_id = local_instrument.id;
         self.history_batch_insert.insert_data(history_entry, local_inst_id).await;
         Ok(())
-    }
-}
-
-struct BinanceSwapClientHistoryService {
-    kline: ClientHistoryService,
-    funding_rate: ClientHistoryService,
-}
-
-#[async_trait]
-impl ClientHistoryServiceTrait for BinanceSwapClientHistoryService {
-    async fn initial_data(&self, instrument: Instrument, end_ms: UnixTimeStamp) -> Result<(), YuError> {
-        self.kline.initial_data(instrument.clone(), end_ms).await?;
-        self.funding_rate.initial_data(instrument, end_ms).await
-    }
-
-    async fn reconcile_history_data(&self, end_ms: UnixTimeStamp) -> Result<(), YuError> {
-        self.kline.reconcile_history_data(end_ms).await
-    }
-
-    async fn insert_history(&self, history_entry: HistoryEntry) -> Result<(), YuError> {
-        if history_entry.history_type == HistoryType::BinanceSwapFundingRate as i32 {
-            self.funding_rate.insert_history(history_entry).await
-        } else {
-            self.kline.insert_history(history_entry).await
-        }
     }
 }
 
@@ -899,10 +874,10 @@ impl ClientHistoryServiceTrait for BinanceSwapFundingRateClientHistoryService {
         };
 
         let local_inst_id = local_instrument.id;
-
+        let end_ms = end_ms - 1;
         let start_ms = match self
             .repository
-            .find_latest_swap_funding_rate_timestamp_by_server_id(binance_instrument.server_id)
+            .find_latest_swap_funding_rate_timestamp_by_server_id(binance_instrument.server_id, end_ms)
             .await?
         {
             Some(timestamp) => timestamp.saturating_add(1),
@@ -1060,11 +1035,15 @@ impl ClientHistoryServiceTrait for BinanceSpotKlineClientHistoryService {
             return Ok(());
         };
 
-        let local_inst_id = local_instrument.id;
+        if local_instrument.quote_asset != USDT_TEXT {
+            return Ok(());
+        }
 
-        let start_ms = match self
+        let local_inst_id = local_instrument.id;
+        let query_end_ms = self.interval.get_close_unix_ms(end_ms) - self.interval.to_milliseconds() - 1;
+        let query_start_ms = match self
             .repository
-            .find_latest_kline_timestamp_by_server_id(binance_instrument.server_id)
+            .find_latest_kline_timestamp_by_server_id(binance_instrument.server_id, query_end_ms)
             .await?
         {
             Some(timestamp) => timestamp.saturating_add(1),
@@ -1076,8 +1055,9 @@ impl ClientHistoryServiceTrait for BinanceSpotKlineClientHistoryService {
                 self.first_candle_timestamp(on_board_time)
             }
         };
-        let end_ms = self.interval.get_close_unix_ms(end_ms);
-        self.backfill_history(binance_instrument.server_id, local_inst_id, start_ms, end_ms).await
+
+        self.backfill_history(binance_instrument.server_id, local_inst_id, query_start_ms, query_end_ms)
+            .await
     }
 
     async fn reconcile_history_data(&self, end_ms: UnixTimeStamp) -> Result<(), YuError> {
@@ -2004,7 +1984,7 @@ mod tests {
         repository.expect_update_instrument().times(0);
 
         let cache = instrument_cache(None);
-        let service = BinanceSpotClientInstrumentService {
+        let service = BinanceClientInstrumentService {
             history_services: HashMap::new(),
             inst_cache: cache.clone(),
             repository: Arc::new(repository),
@@ -2031,7 +2011,7 @@ mod tests {
             .returning(|_| Ok(7));
         repository.expect_update_instrument().times(0);
         let cache = instrument_cache(None);
-        let service = BinanceSpotClientInstrumentService {
+        let service = BinanceClientInstrumentService {
             history_services: HashMap::new(),
             inst_cache: cache.clone(),
             repository: Arc::new(repository),
@@ -2056,7 +2036,7 @@ mod tests {
         repository.expect_create_instrument().times(0);
         repository.expect_update_instrument().times(0);
         let cache = instrument_cache(Some((42, 7)));
-        let service = BinanceSpotClientInstrumentService {
+        let service = BinanceClientInstrumentService {
             history_services: HashMap::new(),
             inst_cache: cache.clone(),
             repository: Arc::new(repository),
@@ -2094,7 +2074,7 @@ mod tests {
         repository.expect_create_instrument().times(0);
 
         let cache = Arc::new(RwLock::new(HashMap::from([(42, cached)])));
-        let service = BinanceSpotClientInstrumentService {
+        let service = BinanceClientInstrumentService {
             history_services: HashMap::new(),
             inst_cache: cache.clone(),
             repository: Arc::new(repository),
@@ -2123,7 +2103,7 @@ mod tests {
             .returning(|_| Ok(()));
         repository.expect_create_instrument().times(0);
         let cache = instrument_cache(Some((42, 7)));
-        let service = BinanceSpotClientInstrumentService {
+        let service = BinanceClientInstrumentService {
             history_services: HashMap::new(),
             inst_cache: cache.clone(),
             repository: Arc::new(repository),
@@ -2147,7 +2127,7 @@ mod tests {
         repository.expect_find_instrument_by_server_id().times(0);
         repository.expect_create_instrument().times(0);
         repository.expect_update_instrument().times(0);
-        let service = BinanceSpotClientInstrumentService {
+        let service = BinanceClientInstrumentService {
             history_services: HashMap::new(),
             inst_cache: instrument_cache(None),
             repository: Arc::new(repository),
@@ -2169,7 +2149,7 @@ mod tests {
         repository.expect_find_instrument_by_server_id().times(0);
         repository.expect_create_instrument().times(0);
         repository.expect_update_instrument().times(0);
-        let service = BinanceSpotClientInstrumentService {
+        let service = BinanceClientInstrumentService {
             history_services: HashMap::new(),
             inst_cache: instrument_cache(None),
             repository: Arc::new(repository),
@@ -2205,7 +2185,7 @@ mod tests {
             .times(1)
             .returning(|_, _| Box::pin(async { Ok(()) }));
         let swap_history_service: ClientHistoryService = Arc::new(swap_history_service);
-        let service = BinanceSpotClientInstrumentService {
+        let service = BinanceClientInstrumentService {
             history_services: HashMap::from([(HistoryType::BinanceSwap, swap_history_service)]),
             inst_cache: instrument_cache(None),
             repository: Arc::new(MockClientBinanceRepositoryTrait::new()),
@@ -2255,7 +2235,7 @@ mod tests {
             })
             .times(0)
             .returning(|_, _| Box::pin(async { Ok(()) }));
-        let service = BinanceSpotClientInstrumentService {
+        let service = BinanceClientInstrumentService {
             history_services: HashMap::from([
                 (HistoryType::BinanceSpot, Arc::new(kline_service) as ClientHistoryService),
                 (HistoryType::BinanceTrade, Arc::new(trade_service) as ClientHistoryService),
@@ -2275,47 +2255,6 @@ mod tests {
                 quote_asset_precision: 8,
                 order_types: vec!["LIMIT".to_string()],
                 symbol_type: "SPOT".to_string(),
-                on_board_time: Some(1_700_000_000_000),
-                filters_json: "[]".to_string(),
-            })),
-        };
-
-        service.initial_data(instrument, 1_700_000_060_000).await.unwrap();
-    }
-
-    // 测试目的：验证 Binance Swap instrument 初始化会同时启动 Kline 和 Funding Rate 历史回补。
-    // 准备数据/过程：分别 mock 组合服务中的 Kline、Funding Rate 子服务，并提交 SWAP instrument。
-    // 预期结果：两个子服务各收到一次相同 instrument 和结束时间，组合初始化成功。
-    #[tokio::test]
-    async fn swap_initial_data_backfills_kline_and_funding_rate() {
-        let mut kline_service = MockClientHistoryServiceTrait::new();
-        kline_service
-            .expect_initial_data()
-            .withf(|instrument, end_ms| instrument.instrument_type == InstrumentType::Binance as i32 && *end_ms == 1_700_000_060_000)
-            .times(1)
-            .returning(|_, _| Box::pin(async { Ok(()) }));
-        let mut funding_rate_service = MockClientHistoryServiceTrait::new();
-        funding_rate_service
-            .expect_initial_data()
-            .withf(|instrument, end_ms| instrument.instrument_type == InstrumentType::Binance as i32 && *end_ms == 1_700_000_060_000)
-            .times(1)
-            .returning(|_, _| Box::pin(async { Ok(()) }));
-        let service = BinanceSwapClientHistoryService {
-            kline: Arc::new(kline_service),
-            funding_rate: Arc::new(funding_rate_service),
-        };
-        let instrument = Instrument {
-            instrument_type: InstrumentType::Binance as i32,
-            payload: Some(instrument::Payload::Binance(crate::sync::models::grpc_sync::BinanceInstrument {
-                server_id: 42,
-                symbol: "BTCUSDT".to_string(),
-                status: "TRADING".to_string(),
-                base_asset: "BTC".to_string(),
-                base_asset_precision: 8,
-                quote_asset: "USDT".to_string(),
-                quote_asset_precision: 8,
-                order_types: vec!["LIMIT".to_string()],
-                symbol_type: "SWAP".to_string(),
                 on_board_time: Some(1_700_000_000_000),
                 filters_json: "[]".to_string(),
             })),
@@ -2407,9 +2346,9 @@ mod tests {
         let mut repository = MockClientBinanceOptionInstrumentRepositoryTrait::new();
         repository
             .expect_find_latest_kline_timestamp_by_server_id()
-            .with(mockall::predicate::eq(42))
+            .with(mockall::predicate::eq(42), mockall::predicate::eq(expected_end_ms))
             .times(1)
-            .returning(move |_| Ok(Some(latest_timestamp)));
+            .returning(move |_, _| Ok(Some(latest_timestamp)));
         let mut grpc_manager = MockGrpcChannelManagerTrait::new();
         grpc_manager
             .expect_sync_history()
@@ -2523,9 +2462,9 @@ mod tests {
         let mut repository = MockClientBinanceOptionInstrumentRepositoryTrait::new();
         repository
             .expect_find_latest_market_price_timestamp_by_server_id()
-            .with(mockall::predicate::eq(42))
+            .with(mockall::predicate::eq(42), mockall::predicate::eq(end_ms - 1))
             .times(1)
-            .returning(move |_| Ok(Some(latest_timestamp)));
+            .returning(move |_, _| Ok(Some(latest_timestamp)));
         let mut grpc_manager = MockGrpcChannelManagerTrait::new();
         grpc_manager
             .expect_sync_history()
@@ -2576,9 +2515,9 @@ mod tests {
             .returning(|| Ok(vec![local_option_instrument(42, 7)]));
         repository
             .expect_find_latest_market_price_timestamp_by_server_id()
-            .with(mockall::predicate::eq(42))
+            .with(mockall::predicate::eq(42), mockall::predicate::eq(end_ms - 1))
             .times(1)
-            .returning(move |_| Ok(Some(latest_timestamp)));
+            .returning(move |_, _| Ok(Some(latest_timestamp)));
         let mut grpc_manager = MockGrpcChannelManagerTrait::new();
         grpc_manager
             .expect_sync_history()

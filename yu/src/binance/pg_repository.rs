@@ -4,6 +4,7 @@ use crate::binance::models::local_po::{
 use crate::errors::YuError;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use li::tools::time::{UnixTimeStamp, history_before_datetime};
 use sqlx::{PgPool, Row};
 use std::sync::Arc;
 
@@ -21,46 +22,36 @@ const FIND_LATEST_SPOT_KLINE_TIMESTAMP_SQL: &str = "
     SELECT MAX(h.candle_begin_time)
     FROM binance_instruments i
     LEFT JOIN binance_spot_kline_history h ON h.inst_id = i.id
-    WHERE i.server_id = $1
+    WHERE i.server_id = $1 AND h.candle_begin_time < $2
 ";
 
 const FIND_LATEST_SWAP_KLINE_TIMESTAMP_SQL: &str = "
     SELECT MAX(h.candle_begin_time)
     FROM binance_instruments i
     LEFT JOIN binance_swap_kline_history h ON h.inst_id = i.id
-    WHERE i.server_id = $1
+    WHERE i.server_id = $1 AND h.candle_begin_time < $2
 ";
 
 const FIND_LATEST_SWAP_FUNDING_RATE_TIMESTAMP_SQL: &str = "
     SELECT MAX(h.funding_time)
     FROM binance_instruments i
     LEFT JOIN binance_swap_funding_rate_history h ON h.inst_id = i.id
-    WHERE i.server_id = $1
+    WHERE i.server_id = $1 AND h.funding_time < $2
 ";
 
 const FIND_LATEST_OPTION_KLINE_TIMESTAMP_SQL: &str = "
     SELECT MAX(h.candle_begin_time)
     FROM binance_option_instruments i
     LEFT JOIN binance_option_kline_history h ON h.inst_id = i.id
-    WHERE i.server_id = $1
+    WHERE i.server_id = $1 and h.candle_begin_time < $2
 ";
 
 const FIND_LATEST_OPTION_MARKET_PRICE_TIMESTAMP_SQL: &str = "
     SELECT MAX(h.acquire_ts)
     FROM binance_option_instruments i
     LEFT JOIN binance_option_market_price_history h ON h.inst_id = i.id
-    WHERE i.server_id = $1
+    WHERE i.server_id = $1 and h.acquire_ts < $2
 ";
-
-const FIND_LATEST_SPOT_TRADE_CURSOR_SQL: &str = "
-    SELECT h.event_time, h.trade_id
-    FROM binance_instruments i
-    JOIN binance_spot_trade_history h ON h.inst_id = i.id
-    WHERE i.server_id = $1
-    ORDER BY h.event_time DESC, h.trade_id DESC
-    LIMIT 1
-";
-
 #[cfg_attr(any(test, feature = "mockable"), mockall::automock)]
 #[async_trait]
 pub trait ClientBinanceRepositoryTrait: Send + Sync {
@@ -70,13 +61,11 @@ pub trait ClientBinanceRepositoryTrait: Send + Sync {
 
     async fn find_instrument_id_by_server_id(&self, server_id: u64) -> Result<Option<u64>, YuError>;
 
-    async fn find_latest_kline_timestamp_by_server_id(&self, server_id: u64) -> Result<Option<u64>, YuError>;
+    async fn find_latest_kline_timestamp_by_server_id(&self, server_id: u64, before: UnixTimeStamp) -> Result<Option<u64>, YuError>;
 
-    async fn find_latest_swap_kline_timestamp_by_server_id(&self, server_id: u64) -> Result<Option<u64>, YuError>;
+    async fn find_latest_swap_kline_timestamp_by_server_id(&self, server_id: u64, before: UnixTimeStamp) -> Result<Option<u64>, YuError>;
 
-    async fn find_latest_swap_funding_rate_timestamp_by_server_id(&self, server_id: u64) -> Result<Option<u64>, YuError>;
-
-    async fn find_latest_spot_trade_cursor_by_server_id(&self, server_id: u64) -> Result<Option<(u64, i64)>, YuError>;
+    async fn find_latest_swap_funding_rate_timestamp_by_server_id(&self, server_id: u64, before: UnixTimeStamp) -> Result<Option<u64>, YuError>;
 
     async fn create_instrument(&self, instrument: LocalBinanceInstrumentPo) -> Result<u64, YuError>;
 
@@ -96,9 +85,9 @@ pub trait ClientBinanceOptionInstrumentRepositoryTrait: Send + Sync {
 
     async fn find_instrument_by_server_id(&self, server_id: u64) -> Result<Option<LocalBinanceOptionInstrumentPo>, YuError>;
 
-    async fn find_latest_kline_timestamp_by_server_id(&self, server_id: u64) -> Result<Option<u64>, YuError>;
+    async fn find_latest_kline_timestamp_by_server_id(&self, server_id: u64, before: UnixTimeStamp) -> Result<Option<u64>, YuError>;
 
-    async fn find_latest_market_price_timestamp_by_server_id(&self, server_id: u64) -> Result<Option<u64>, YuError>;
+    async fn find_latest_market_price_timestamp_by_server_id(&self, server_id: u64, before: UnixTimeStamp) -> Result<Option<u64>, YuError>;
 
     async fn create_instrument(&self, instrument: LocalBinanceOptionInstrumentPo) -> Result<u64, YuError>;
 
@@ -144,13 +133,13 @@ impl ClientBinanceOptionInstrumentRepositoryTrait for ClientBinanceOptionInstrum
         row.map(option_instrument_from_row).transpose()
     }
 
-    async fn find_latest_kline_timestamp_by_server_id(&self, server_id: u64) -> Result<Option<u64>, YuError> {
-        self.find_latest_history_timestamp(server_id, FIND_LATEST_OPTION_KLINE_TIMESTAMP_SQL)
+    async fn find_latest_kline_timestamp_by_server_id(&self, server_id: u64, before: UnixTimeStamp) -> Result<Option<u64>, YuError> {
+        self.find_latest_history_timestamp(server_id, FIND_LATEST_OPTION_KLINE_TIMESTAMP_SQL, before)
             .await
     }
 
-    async fn find_latest_market_price_timestamp_by_server_id(&self, server_id: u64) -> Result<Option<u64>, YuError> {
-        self.find_latest_history_timestamp(server_id, FIND_LATEST_OPTION_MARKET_PRICE_TIMESTAMP_SQL)
+    async fn find_latest_market_price_timestamp_by_server_id(&self, server_id: u64, before: UnixTimeStamp) -> Result<Option<u64>, YuError> {
+        self.find_latest_history_timestamp(server_id, FIND_LATEST_OPTION_MARKET_PRICE_TIMESTAMP_SQL, before)
             .await
     }
 
@@ -274,9 +263,14 @@ impl ClientBinanceOptionInstrumentRepositoryTrait for ClientBinanceOptionInstrum
 }
 
 impl ClientBinanceOptionInstrumentRepositoryImpl {
-    async fn find_latest_history_timestamp(&self, server_id: u64, query: &'static str) -> Result<Option<u64>, YuError> {
+    async fn find_latest_history_timestamp(&self, server_id: u64, query: &'static str, before: UnixTimeStamp) -> Result<Option<u64>, YuError> {
         let server_id = i64::try_from(server_id).map_err(|_| YuError::new("Binance Option server instrument ID exceeds BIGINT range"))?;
-        let timestamp: Option<DateTime<Utc>> = sqlx::query_scalar(query).bind(server_id).fetch_one(&self.pg_pool).await?;
+        let before_time = history_before_datetime(before)?;
+        let timestamp: Option<DateTime<Utc>> = sqlx::query_scalar(query)
+            .bind(server_id)
+            .bind(before_time)
+            .fetch_one(&self.pg_pool)
+            .await?;
         timestamp
             .map(|timestamp| u64::try_from(timestamp.timestamp_millis()).map_err(|_| YuError::new("negative Binance Option history timestamp")))
             .transpose()
@@ -320,32 +314,19 @@ impl ClientBinanceRepositoryTrait for ClientBinanceRepositoryImpl {
             .transpose()
     }
 
-    async fn find_latest_kline_timestamp_by_server_id(&self, server_id: u64) -> Result<Option<u64>, YuError> {
-        self.find_latest_kline_timestamp(server_id, FIND_LATEST_SPOT_KLINE_TIMESTAMP_SQL).await
-    }
-
-    async fn find_latest_swap_kline_timestamp_by_server_id(&self, server_id: u64) -> Result<Option<u64>, YuError> {
-        self.find_latest_kline_timestamp(server_id, FIND_LATEST_SWAP_KLINE_TIMESTAMP_SQL).await
-    }
-
-    async fn find_latest_swap_funding_rate_timestamp_by_server_id(&self, server_id: u64) -> Result<Option<u64>, YuError> {
-        self.find_latest_history_timestamp(server_id, FIND_LATEST_SWAP_FUNDING_RATE_TIMESTAMP_SQL)
+    async fn find_latest_kline_timestamp_by_server_id(&self, server_id: u64, before: UnixTimeStamp) -> Result<Option<u64>, YuError> {
+        self.find_latest_kline_timestamp(server_id, before, FIND_LATEST_SPOT_KLINE_TIMESTAMP_SQL)
             .await
     }
 
-    async fn find_latest_spot_trade_cursor_by_server_id(&self, server_id: u64) -> Result<Option<(u64, i64)>, YuError> {
-        let server_id = i64::try_from(server_id).map_err(|_| YuError::new("Binance server instrument ID exceeds BIGINT range"))?;
-        let latest: Option<(chrono::DateTime<chrono::Utc>, i64)> = sqlx::query_as(FIND_LATEST_SPOT_TRADE_CURSOR_SQL)
-            .bind(server_id)
-            .fetch_optional(&self.pg_pool)
-            .await?;
-        latest
-            .map(|(event_time, trade_id)| {
-                u64::try_from(event_time.timestamp_millis())
-                    .map(|event_time| (event_time, trade_id))
-                    .map_err(|_| YuError::new("negative Binance spot trade event time"))
-            })
-            .transpose()
+    async fn find_latest_swap_kline_timestamp_by_server_id(&self, server_id: u64, before: UnixTimeStamp) -> Result<Option<u64>, YuError> {
+        self.find_latest_kline_timestamp(server_id, before, FIND_LATEST_SWAP_KLINE_TIMESTAMP_SQL)
+            .await
+    }
+
+    async fn find_latest_swap_funding_rate_timestamp_by_server_id(&self, server_id: u64, before: UnixTimeStamp) -> Result<Option<u64>, YuError> {
+        self.find_latest_history_timestamp(server_id, before, FIND_LATEST_SWAP_FUNDING_RATE_TIMESTAMP_SQL)
+            .await
     }
 
     async fn create_instrument(&self, instrument: LocalBinanceInstrumentPo) -> Result<u64, YuError> {
@@ -434,14 +415,22 @@ impl ClientBinanceRepositoryTrait for ClientBinanceRepositoryImpl {
 }
 
 impl ClientBinanceRepositoryImpl {
-    async fn find_latest_kline_timestamp(&self, server_id: u64, query: &'static str) -> Result<Option<u64>, YuError> {
-        self.find_latest_history_timestamp(server_id, query).await
+    async fn find_latest_kline_timestamp(&self, server_id: u64, before: UnixTimeStamp, query: &'static str) -> Result<Option<u64>, YuError> {
+        self.find_latest_history_timestamp(server_id, before, query).await
     }
 
-    async fn find_latest_history_timestamp(&self, server_id: u64, query: &'static str) -> Result<Option<u64>, YuError> {
+    /// 查询指定历史记录时间上界之前的最新时间戳。
+    /// 变量说明：`before_time` 为 `before` 毫秒时间戳转换后的 UTC `DateTime`，用于作为 SQL `$2` 的 `TIMESTAMPTZ` 查询上界。
+    async fn find_latest_history_timestamp(&self, server_id: u64, before: UnixTimeStamp, query: &'static str) -> Result<Option<u64>, YuError> {
         let server_id = i64::try_from(server_id).map_err(|_| YuError::new("Binance server instrument ID exceeds BIGINT range"))?;
-        let timestamp: Option<chrono::DateTime<chrono::Utc>> =
-            sqlx::query_scalar(query).bind(server_id).fetch_optional(&self.pg_pool).await?.flatten();
+        // 将 Unix 毫秒上界转换为 UTC DateTime，避免 PostgreSQL 侧 BIGINT 溢出与浮点精度转换
+        let before_time = history_before_datetime(before)?;
+        let timestamp: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(query)
+            .bind(server_id)
+            .bind(before_time)
+            .fetch_optional(&self.pg_pool)
+            .await?
+            .flatten();
         timestamp
             .map(|timestamp| u64::try_from(timestamp.timestamp_millis()).map_err(|_| YuError::new("negative Binance history timestamp")))
             .transpose()

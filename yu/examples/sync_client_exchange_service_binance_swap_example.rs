@@ -9,7 +9,7 @@ use yu::config::get_config;
 use yu::errors::YuError;
 use yu::sync::client::database::initial_grpc_client_tables;
 use yu::sync::client::grpc_manager::get_grpc_manager_from_config;
-use yu::sync::client::service::binance::BinanceSpotClientInstrumentService;
+use yu::sync::client::service::binance::BinanceClientInstrumentService;
 use yu::sync::models::grpc_sync::instrument::Payload;
 use yu::sync::models::grpc_sync::sync_interface_client::SyncInterfaceClient;
 use yu::sync::models::grpc_sync::{Empty, Instrument, InstrumentType};
@@ -30,7 +30,7 @@ async fn main() -> Result<(), YuError> {
     let _app_config = get_config();
 
     initial_grpc_client_tables(None).await?;
-    let binance_instrument_service = BinanceSpotClientInstrumentService::for_production()?;
+    let binance_instrument_service = BinanceClientInstrumentService::for_production()?;
     let connection_manager = get_grpc_manager_from_config();
     let mut server = SyncInterfaceClient::new(connection_manager.connect().await).max_decoding_message_size(16 * 1024 * 1024); // 16 M;
     let response = server.list_instrument(Request::new(Empty {})).await?;

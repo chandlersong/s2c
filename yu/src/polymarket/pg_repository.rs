@@ -2,9 +2,18 @@ use crate::errors::YuError;
 use crate::polymarket::local_po::LocalPolyMarketInstrumentPo;
 use crate::postgresql_db::get_sync_client_pg_pool_sync;
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use li::tools::time::{UnixTimeStamp, history_before_datetime};
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+const FIND_LATEST_POLYMARKET_PRICE_TIMESTAMP_SQL: &str = "
+    SELECT MAX(pph.timestamp)
+    FROM polymarket_instruments pi
+    LEFT JOIN polymarket_price_history pph ON pph.instrument_id = pi.id
+    WHERE pi.server_id = $1 AND pph.timestamp < $2
+";
 
 #[cfg_attr(any(test, feature = "mockable"), mockall::automock)]
 #[async_trait]
@@ -32,7 +41,7 @@ pub trait ClientPolyMarketRepositoryTrait {
     async fn find_instrument_by_server_id(&self, server_id: u64) -> Result<Option<LocalPolyMarketInstrumentPo>, YuError>;
 
     //通过server id 返回数据库中最最新的timestamp
-    async fn get_lastest_timestamps_by_server_id(&self, server_id: u64) -> Result<u64, YuError>;
+    async fn get_lastest_timestamps_by_server_id(&self, server_id: u64, before: UnixTimeStamp) -> Result<u64, YuError>;
 }
 
 pub type ClientPolyMarketRepository = Arc<dyn ClientPolyMarketRepositoryTrait + Send + Sync>;
@@ -170,21 +179,25 @@ impl ClientPolyMarketRepositoryTrait for ClientPolyMarketRepositoryImpl {
         )
     }
 
-    async fn get_lastest_timestamps_by_server_id(&self, server_id: u64) -> Result<u64, YuError> {
-        let timestamp: Option<i64> = sqlx::query_scalar(
-            r#"
-            SELECT (EXTRACT(EPOCH FROM MAX(pph.timestamp)) * 1000)::bigint
-            FROM polymarket_instruments pi
-            LEFT JOIN polymarket_price_history pph ON pph.instrument_id = pi.id
-            WHERE pi.server_id = $1
-            "#,
-        )
-        .bind(server_id as i64)
-        .fetch_one(&self.pg_pool)
-        .await?;
+    /// 查询指定时间上界之前的 Polymarket 最新价格时间戳。
+    /// 变量说明：`server_id` 为校验并转换后的 PostgreSQL BIGINT 服务端 instrument ID；
+    /// `before_time` 为 `before` 毫秒时间戳转换后的 UTC `DateTime` 查询上界；
+    /// `timestamp` 为数据库返回的最新 `TIMESTAMPTZ` 时间。
+    async fn get_lastest_timestamps_by_server_id(&self, server_id: u64, before: UnixTimeStamp) -> Result<u64, YuError> {
+        // 将服务端 instrument ID 校验并转换为 PostgreSQL BIGINT
+        let server_id = i64::try_from(server_id).map_err(|_| YuError::new("Polymarket server instrument ID exceeds BIGINT range"))?;
+        // 将 Unix 毫秒上界转换为 UTC DateTime，直接以 TIMESTAMPTZ 绑定查询
+        let before_time = history_before_datetime(before)?;
+        // 执行查询获取小于时间上界的最新价格时间戳
+        let timestamp: Option<DateTime<Utc>> = sqlx::query_scalar(FIND_LATEST_POLYMARKET_PRICE_TIMESTAMP_SQL)
+            .bind(server_id)
+            .bind(before_time)
+            .fetch_optional(&self.pg_pool)
+            .await?
+            .flatten();
 
         match timestamp {
-            Some(timestamp) => u64::try_from(timestamp).map_err(|_| YuError::new("negative Polymarket history timestamp")),
+            Some(timestamp) => u64::try_from(timestamp.timestamp_millis()).map_err(|_| YuError::new("negative Polymarket history timestamp")),
             None => Ok(0),
         }
     }

@@ -1,9 +1,25 @@
 use crate::errors::YuError;
 use crate::okx::local_po::LocalOkxInstrumentPo;
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use li::tools::time::{UnixTimeStamp, history_before_datetime};
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+const FIND_LATEST_OKX_KLINE_TIMESTAMP_SQL: &str = "
+    SELECT MAX(h.timestamp)
+    FROM okx_instruments i
+    LEFT JOIN okx_kline_history h ON h.instrument_id = i.id
+    WHERE i.server_id = $1 AND h.timestamp < $2
+";
+
+const FIND_LATEST_OKX_OPTION_SUMMARY_TIMESTAMP_SQL: &str = "
+    SELECT MAX(h.acquire_ts)
+    FROM okx_instruments i
+    LEFT JOIN okx_option_summary h ON h.instrument_id = i.id
+    WHERE i.server_id = $1 AND h.acquire_ts < $2
+";
 
 #[cfg_attr(any(test, feature = "mockable"), mockall::automock)]
 #[async_trait]
@@ -24,12 +40,12 @@ pub trait ClientOkxRepositoryTrait {
     //返回server id+数据库中timestamp
     async fn list_instrument_timestamps(&self) -> Result<HashMap<u64, u64>, YuError>;
 
-    async fn find_latest_kline_timestamp_by_server_id(&self, server_id: u64) -> Result<Option<u64>, YuError>;
+    async fn find_latest_kline_timestamp_by_server_id(&self, server_id: u64, before: UnixTimeStamp) -> Result<Option<u64>, YuError>;
 
     // 返回 server id -> latest acquire_ts (ms) 在 okx_option_summary 表中
     async fn list_option_summary_timestamps(&self) -> Result<HashMap<u64, u64>, YuError>;
 
-    async fn find_latest_option_summary_timestamp_by_server_id(&self, server_id: u64) -> Result<Option<u64>, YuError>;
+    async fn find_latest_option_summary_timestamp_by_server_id(&self, server_id: u64, before: UnixTimeStamp) -> Result<Option<u64>, YuError>;
 
     /// Insert a new okx instrument into okx_instruments table.
     async fn create_instruments(&self, po: LocalOkxInstrumentPo) -> Result<u64, YuError>;
@@ -90,25 +106,9 @@ impl ClientOkxRepositoryTrait for ClientOkxRepositoryImpl {
         Ok(map)
     }
 
-    async fn find_latest_kline_timestamp_by_server_id(&self, server_id: u64) -> Result<Option<u64>, YuError> {
-        let server_id = i64::try_from(server_id).map_err(|_| YuError::new("OKX server instrument ID exceeds BIGINT range"))?;
-        let timestamp: Option<i64> = sqlx::query_scalar(
-            r#"
-            SELECT (EXTRACT(EPOCH FROM max(h.timestamp)) * 1000)::bigint
-            FROM okx_instruments i
-            LEFT JOIN okx_kline_history h ON h.instrument_id = i.id
-            WHERE i.server_id = $1
-            GROUP BY i.server_id
-            "#,
-        )
-        .bind(server_id)
-        .fetch_optional(&self.pg_pool)
-        .await?
-        .flatten();
-
-        timestamp
-            .map(|timestamp| u64::try_from(timestamp).map_err(|_| YuError::new("negative OKX kline timestamp")))
-            .transpose()
+    async fn find_latest_kline_timestamp_by_server_id(&self, server_id: u64, before: UnixTimeStamp) -> Result<Option<u64>, YuError> {
+        self.find_latest_history_timestamp(server_id, before, FIND_LATEST_OKX_KLINE_TIMESTAMP_SQL, "negative OKX kline timestamp")
+            .await
     }
 
     async fn list_option_summary_timestamps(&self) -> Result<HashMap<u64, u64>, YuError> {
@@ -123,25 +123,14 @@ impl ClientOkxRepositoryTrait for ClientOkxRepositoryImpl {
         Ok(map)
     }
 
-    async fn find_latest_option_summary_timestamp_by_server_id(&self, server_id: u64) -> Result<Option<u64>, YuError> {
-        let server_id = i64::try_from(server_id).map_err(|_| YuError::new("OKX server instrument ID exceeds BIGINT range"))?;
-        let timestamp: Option<i64> = sqlx::query_scalar(
-            r#"
-            SELECT (EXTRACT(EPOCH FROM max(h.acquire_ts)) * 1000)::bigint
-            FROM okx_instruments i
-            LEFT JOIN okx_option_summary h ON h.instrument_id = i.id
-            WHERE i.server_id = $1
-            GROUP BY i.server_id
-            "#,
+    async fn find_latest_option_summary_timestamp_by_server_id(&self, server_id: u64, before: UnixTimeStamp) -> Result<Option<u64>, YuError> {
+        self.find_latest_history_timestamp(
+            server_id,
+            before,
+            FIND_LATEST_OKX_OPTION_SUMMARY_TIMESTAMP_SQL,
+            "negative OKX option summary timestamp",
         )
-        .bind(server_id)
-        .fetch_optional(&self.pg_pool)
-        .await?
-        .flatten();
-
-        timestamp
-            .map(|timestamp| u64::try_from(timestamp).map_err(|_| YuError::new("negative OKX option summary timestamp")))
-            .transpose()
+        .await
     }
 
     async fn create_instruments(&self, po: LocalOkxInstrumentPo) -> Result<u64, YuError> {
@@ -240,6 +229,36 @@ impl ClientOkxRepositoryTrait for ClientOkxRepositoryImpl {
     }
 }
 
+impl ClientOkxRepositoryImpl {
+    /// 查询 OKX 指定历史记录时间上界之前的最新时间戳。
+    /// 变量说明：`server_id` 为校验并转换后的 PostgreSQL BIGINT 服务端 instrument ID；
+    /// `before_time` 为 `before` 毫秒时间戳转换后的 UTC `DateTime` 查询上界；
+    /// `timestamp` 为数据库返回的最新 `TIMESTAMPTZ` 时间。
+    async fn find_latest_history_timestamp(
+        &self,
+        server_id: u64,
+        before: UnixTimeStamp,
+        query: &'static str,
+        negative_error: &'static str,
+    ) -> Result<Option<u64>, YuError> {
+        // 将服务端 instrument ID 校验并转换为 PostgreSQL BIGINT
+        let server_id = i64::try_from(server_id).map_err(|_| YuError::new("OKX server instrument ID exceeds BIGINT range"))?;
+        // 将 Unix 毫秒上界转换为 UTC DateTime，直接以 TIMESTAMPTZ 绑定查询
+        let before_time = history_before_datetime(before)?;
+        // 执行查询获取小于时间上界的最新时间戳
+        let timestamp: Option<DateTime<Utc>> = sqlx::query_scalar(query)
+            .bind(server_id)
+            .bind(before_time)
+            .fetch_optional(&self.pg_pool)
+            .await?
+            .flatten();
+
+        timestamp
+            .map(|timestamp| u64::try_from(timestamp.timestamp_millis()).map_err(|_| YuError::new(negative_error)))
+            .transpose()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,7 +273,7 @@ mod tests {
             .unwrap();
         let repository = ClientOkxRepositoryImpl { pg_pool: pool };
 
-        let result = repository.find_latest_kline_timestamp_by_server_id(u64::MAX).await;
+        let result = repository.find_latest_kline_timestamp_by_server_id(u64::MAX, 1_700_000_000_000).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
@@ -269,7 +288,9 @@ mod tests {
             .unwrap();
         let repository = ClientOkxRepositoryImpl { pg_pool: pool };
 
-        let result = repository.find_latest_option_summary_timestamp_by_server_id(u64::MAX).await;
+        let result = repository
+            .find_latest_option_summary_timestamp_by_server_id(u64::MAX, 1_700_000_000_000)
+            .await;
 
         assert_eq!(
             result.unwrap_err().to_string(),

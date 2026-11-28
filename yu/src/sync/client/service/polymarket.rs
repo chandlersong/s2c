@@ -220,13 +220,16 @@ impl ClientHistoryServiceTrait for PolymarketClientHistoryService {
 
         let local_instrument = find_or_create_local_instrument(&self.pm_repo, &self.inst_cache, server_instrument.clone()).await?;
 
-        let latest_timestamp = self.pm_repo.get_lastest_timestamps_by_server_id(server_instrument.server_id).await?;
+        let end_timestamp = end_ms;
+        let latest_timestamp = self
+            .pm_repo
+            .get_lastest_timestamps_by_server_id(server_instrument.server_id, end_timestamp)
+            .await?;
         let start_timestamp = if latest_timestamp == 0 {
             server_instrument.start_ms
         } else {
             latest_timestamp
         };
-        let end_timestamp = end_ms;
 
         if start_timestamp >= end_timestamp || (end_timestamp - start_timestamp) < self.interval.to_milliseconds() {
             debug!(
@@ -575,8 +578,8 @@ mod tests {
             })
             .returning(|_| Ok(1));
         repo.expect_get_lastest_timestamps_by_server_id()
-            .withf(|server_id| *server_id == 42)
-            .returning(|_| Ok(0));
+            .withf(move |server_id, before| *server_id == 42 && *before == now)
+            .returning(|_, _| Ok(0));
         let mut manager = MockGrpcChannelManagerTrait::new();
         manager
             .expect_sync_history()
@@ -627,8 +630,8 @@ mod tests {
             .returning(|_| Ok(Some(local_instrument(42))));
         repo.expect_create_instruments().never();
         repo.expect_get_lastest_timestamps_by_server_id()
-            .withf(|server_id| *server_id == 42)
-            .returning(|_| Ok(150));
+            .withf(move |server_id, before| *server_id == 42 && *before == now)
+            .returning(|_, _| Ok(150));
         let mut manager = MockGrpcChannelManagerTrait::new();
         manager
             .expect_sync_history()

@@ -1,6 +1,6 @@
 use crate::errors::YuError;
 use crate::sync::client::grpc_manager::GrpcChannelManager;
-use crate::sync::client::service::binance::{BinanceOptionClientInstrumentService, BinanceSpotClientInstrumentService};
+use crate::sync::client::service::binance::{BinanceClientInstrumentService, BinanceOptionClientInstrumentService};
 use crate::sync::client::service::okx::OkxHistoryClientService;
 use crate::sync::client::service::polymarket::PolymarketClientInstrumentService;
 use crate::sync::models::grpc_sync::{
@@ -101,7 +101,7 @@ impl SyncClientService {
         let okx_instruments = OkxHistoryClientService::for_production()?;
         history_services.extend(okx_instruments.supported_history_services()?);
         // 组装Binance Spot和Swap的service
-        let binance_instruments = BinanceSpotClientInstrumentService::for_production()?;
+        let binance_instruments = BinanceClientInstrumentService::for_production()?;
         history_services.extend(binance_instruments.supported_history_services()?);
         // 组装 Binance Option 的 instrument 和 history services
         let binance_option_instruments = BinanceOptionClientInstrumentService::for_production()?;

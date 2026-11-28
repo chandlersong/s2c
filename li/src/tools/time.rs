@@ -1,3 +1,4 @@
+use crate::errors::LiError;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone, Timelike, Utc};
 use std::time::UNIX_EPOCH;
 use tokio::time::Instant;
@@ -128,6 +129,14 @@ pub fn format_timestamp_millis(timestamp: i64) -> String {
     DateTime::from_timestamp_millis(timestamp)
         .expect("timestamp in milliseconds must be representable")
         .to_rfc3339()
+}
+
+/// 将 Polymarket 历史查询上界的 Unix 毫秒时间戳安全转换为 UTC `DateTime`。
+/// 变量说明：`before_ms_i64` 为经过 `i64::try_from` 范围校验后的有符号毫秒时间戳。
+pub fn history_before_datetime(before_ms: UnixTimeStamp) -> Result<DateTime<Utc>, LiError> {
+    // 校验毫秒时间戳是否在 PostgreSQL BIGINT（i64）范围内，避免静默回绕
+    let before_ms_i64 = i64::try_from(before_ms).map_err(|_| LiError::new("Polymarket history timestamp exceeds BIGINT range"))?;
+    DateTime::from_timestamp_millis(before_ms_i64).ok_or_else(|| LiError::new("invalid Polymarket history timestamp"))
 }
 
 #[cfg(test)]
