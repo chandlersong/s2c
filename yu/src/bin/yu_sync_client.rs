@@ -100,15 +100,16 @@ async fn initial_data(client_service: Arc<SyncClientService>, manager: GrpcChann
     let resp = server.list_instrument(Request::new(Empty {})).await?;
     let inst_list = resp.into_inner();
     info!("获取instrument列表个数.{}", inst_list.instruments.len());
-    let server_inst_vec = inst_list.clone().instruments;
+    if let Err(e) = client_service.initial_data(inst_list.clone(), start_up_time).await {
+        error!("error initializing client: {}", e);
+    }
+    let server_inst_vec = inst_list.instruments;
     for instrument in server_inst_vec {
         if let Err(e) = client_service.reconcile_instrument(instrument).await {
             error!("error reconciling instrument with server: {}", e);
         }
     }
-    if let Err(e) = client_service.initial_data(inst_list, start_up_time).await {
-        error!("error initializing client: {}", e);
-    }
+
     info!("async_sync_server done. 历史数据异步写入，可能过会儿更新");
     Ok(())
 }
