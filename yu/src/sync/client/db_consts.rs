@@ -435,19 +435,8 @@ CREATE TABLE IF NOT EXISTS binance_swap_funding_rate_history (
     funding_rate DOUBLE PRECISION NOT NULL,
     mark_price DOUBLE PRECISION,
     batch_timestamp BIGINT NOT NULL,
-    PRIMARY KEY (inst_id, funding_time)
+    PRIMARY KEY (id)
 );
-SELECT create_hypertable(
-  'binance_swap_funding_rate_history',
-  'funding_time',
-  if_not_exists => TRUE
-);
-ALTER TABLE binance_swap_funding_rate_history SET (
-  timescaledb.enable_columnstore,
-  timescaledb.orderby = 'funding_time DESC',
-  timescaledb.segmentby = 'inst_id'
-);
-SELECT add_compression_policy('binance_swap_funding_rate_history', INTERVAL '30 days');
 "#;
 
 pub const CREATE_BINANCE_ORDER_BOOK_SNAPSHOT_TABLE: &str = r#"
