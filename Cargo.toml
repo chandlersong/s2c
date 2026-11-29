@@ -27,12 +27,9 @@ sonyflake = "0.4.0"
 chrono = "0.4.39"
 rocksdb = "0.23.0"
 prost = "0.14.1"
-prost-build = "0.12"
-backon = "1.5.2"
 polars = { version = "0.49.1", features = ["lazy", "csv", "parquet", "ipc"] }
 duckdb = { version = "~1.10503.1", features = ["r2d2", "polars"] } # 根据需要添加 feature
 thiserror = "2.0.16"
-rs-snowflake = "0.6.0"
 config = { version = "0.15.16", features = ["yaml"] }
 tokio-tungstenite = { version = "0.28.0", features = ["native-tls"] }
 tokio-native-tls = "0.3"
@@ -45,9 +42,6 @@ serial_test = "3.5.0"
 bon = "3"   # 或最新版本
 ### DEV ####
 mockall = { version = "0.15.0" }
-mockall_double = { version = "0.3.1" }
 
 # 网络库
 reqwest = { version = "0.12.23", features = ["json", "rustls-tls"] }
-reqwest-retry = "0.5"
-reqwest-middleware = "0.3"      # 提供 ExponentialBackoff
