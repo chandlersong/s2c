@@ -1,4 +1,4 @@
-use crate::binance::bn_consts::BN_SYMBOL_STATUS_TRADING;
+use crate::binance::bn_consts::{BN_SYMBOL_STATUS_NOT_TRADING, BN_SYMBOL_STATUS_TRADING};
 use crate::binance::db_consts::initial_tables;
 use crate::binance::duckdb_repository::{BNInstrumentRepository, get_instrument_repo_for_production};
 use crate::binance::models::po::BinanceInstrument;
@@ -262,18 +262,32 @@ impl BinanceDashboard {
         .await
     }
 
-    /// Reuses stored IDs, inserts new instruments, and marks symbols absent from the response as not trading.
+    /// Reuses stored IDs, inserts new instruments, updates changed instruments, and marks symbols absent from the response as not trading.
+    ///
+    /// 新增变量说明：
+    /// - `existing_list`: 数据库中当前对应类型的全部交易对记录。
+    /// - `existing_symbols`: 按 symbol 索引的旧交易对映射，用于比对变更与识别下架。
+    /// - `live_instruments`: 本次处理后的最新交易对映射。
+    /// - `not_trading_ids`: 响应中缺失且尚未标记为 NOT_TRADING 的旧记录 ID 列表。
     async fn persist_exchange_instruments(
         &self,
         instruments: Vec<BinanceInstrument>,
         inst_types: Vec<InstrumentType>,
     ) -> Result<HashMap<String, BinanceInstrument>, YuError> {
-        let mut existing_symbols = self.instrument_repo.get_map_of_symbol_id(inst_types).await?;
+        // 查询当前数据库中对应类型的全部交易对，用于比对新增、变更与下架
+        let existing_list = self.instrument_repo.get_instruments_by_types(inst_types).await?;
+        let mut existing_symbols: HashMap<String, BinanceInstrument> = existing_list.into_iter().map(|inst| (inst.symbol.clone(), inst)).collect();
         let mut live_instruments = HashMap::new();
 
+        // 逐个比对新拉取的交易对：已存在则复用 ID 并按需更新，不存在则插入
         for mut instrument in instruments {
             match existing_symbols.remove(&instrument.symbol) {
-                Some(server_id) => instrument.id = server_id as i64,
+                Some(existing) => {
+                    instrument.id = existing.id;
+                    if instrument != existing {
+                        self.instrument_repo.update_instrument(instrument.clone()).await?;
+                    }
+                }
                 None => {
                     if let Err(error) = self.instrument_repo.insert_instrument(instrument.clone()).await {
                         error!(
@@ -287,9 +301,13 @@ impl BinanceDashboard {
             live_instruments.insert(instrument.symbol.clone(), instrument);
         }
 
-        self.instrument_repo
-            .mark_instruments_not_trading(existing_symbols.into_values().collect())
-            .await?;
+        // 仅对响应中缺失且状态尚非 NOT_TRADING 的旧记录执行下架标记
+        let not_trading_ids = existing_symbols
+            .into_values()
+            .filter(|inst| inst.status != BN_SYMBOL_STATUS_NOT_TRADING)
+            .map(|inst| inst.id as u64)
+            .collect();
+        self.instrument_repo.mark_instruments_not_trading(not_trading_ids).await?;
         Ok(live_instruments)
     }
 
@@ -334,5 +352,70 @@ impl BinanceDashboard {
         let aligned = interval_to_use.get_close_unix_ms(earliest);
 
         Some(aligned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binance::duckdb_repository::MockBNInstrumentRepositoryTrait;
+
+    // 测试目的：验证 persist_exchange_instruments 在交易对已存在且字段有变化时，会复用旧 ID 并调用 update_instrument。
+    // 准备数据/过程：准备一条数据库旧记录和一条 filters 发生变化的新记录，使用 mock repo 预期调用 get_instruments_by_types、update_instrument 和 mark_instruments_not_trading，然后调用 persist_exchange_instruments。
+    // 预期结果：返回的交易对保留旧 ID 100 且包含新 filters，update_instrument 被调用一次。
+    #[tokio::test]
+    async fn persist_exchange_instruments_updates_when_changed() {
+        let existing = BinanceInstrument {
+            id: 100,
+            symbol: "BTCUSDT".to_string(),
+            status: BN_SYMBOL_STATUS_TRADING.to_string(),
+            base_asset: "BTC".to_string(),
+            base_asset_precision: 8,
+            quote_asset: "USDT".to_string(),
+            quote_asset_precision: 8,
+            order_types: vec!["LIMIT".to_string()],
+            symbol_type: InstrumentType::Spot,
+            on_board_time: None,
+            filters: serde_json::json!([{"filterType": "PRICE_FILTER", "tickSize": "0.01"}]),
+        };
+        let mut updated = existing.clone();
+        updated.id = 999;
+        updated.filters = serde_json::json!([{"filterType": "PRICE_FILTER", "tickSize": "0.1"}]);
+
+        let mut mock_repo = MockBNInstrumentRepositoryTrait::new();
+        let existing_clone = existing.clone();
+        mock_repo
+            .expect_get_instruments_by_types()
+            .times(1)
+            .returning(move |_| Ok(vec![existing_clone.clone()]));
+        mock_repo
+            .expect_update_instrument()
+            .withf(|inst| inst.id == 100 && inst.filters == serde_json::json!([{"filterType": "PRICE_FILTER", "tickSize": "0.1"}]))
+            .times(1)
+            .returning(|_| Ok(()));
+        mock_repo
+            .expect_mark_instruments_not_trading()
+            .withf(|ids| ids.is_empty())
+            .times(1)
+            .returning(|_| Ok(()));
+
+        let dashboard = BinanceDashboard {
+            spot_symbols: Arc::new(RwLock::new(HashMap::new())),
+            swap_symbols: Arc::new(RwLock::new(HashMap::new())),
+            data_retention_hours: 24,
+            debug_mood: false,
+            instrument_repo: Arc::new(mock_repo),
+        };
+
+        let result = dashboard
+            .persist_exchange_instruments(vec![updated], vec![InstrumentType::Spot])
+            .await
+            .unwrap();
+
+        assert_eq!(result.get("BTCUSDT").unwrap().id, 100);
+        assert_eq!(
+            result.get("BTCUSDT").unwrap().filters,
+            serde_json::json!([{"filterType": "PRICE_FILTER", "tickSize": "0.1"}])
+        );
     }
 }

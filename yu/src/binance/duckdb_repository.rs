@@ -39,6 +39,7 @@ pub trait BNInstrumentRepositoryTrait {
     //
     // a map key is symbol，value is id
     async fn get_map_of_symbol_id(&self, inst_types: Vec<InstrumentType>) -> Result<HashMap<String, u64>, YuError>;
+    async fn get_instruments_by_types(&self, inst_types: Vec<InstrumentType>) -> Result<Vec<BinanceInstrument>, YuError>;
     async fn insert_instrument(&self, instrument: BinanceInstrument) -> Result<(), YuError>;
 
     ///
@@ -470,6 +471,35 @@ impl BNInstrumentRepositoryTrait for BNInstrumentRepositoryImpl {
         Ok(instruments)
     }
 
+    async fn get_instruments_by_types(&self, inst_types: Vec<InstrumentType>) -> Result<Vec<BinanceInstrument>, YuError> {
+        if inst_types.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // 展开查询类型，兼容历史数据中以 PERPETUAL 存储的 Swap 记录
+        let mut type_names: Vec<String> = inst_types.iter().map(|t| t.as_str().to_string()).collect();
+        if inst_types.contains(&InstrumentType::Swap) {
+            type_names.push("PERPETUAL".to_string());
+        }
+
+        let conn = self.provider.acquire()?;
+        let placeholders = vec!["?"; type_names.len()].join(", ");
+        let sql = format!(
+            "SELECT id, symbol, status, base_asset, base_asset_precision, quote_asset, quote_asset_precision, order_types, symbol_type, on_board_time, filters \
+             FROM bn_instruments \
+             WHERE UPPER(symbol_type) IN ({placeholders});"
+        );
+        let params = type_names.into_iter().map(duckdb::types::Value::Text).collect::<Vec<_>>();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(duckdb::params_from_iter(params.iter()))?;
+        let mut instruments = Vec::new();
+        while let Some(row) = rows.next()? {
+            instruments.push(row_to_binance_instrument(row)?);
+        }
+
+        Ok(instruments)
+    }
+
     async fn insert_instrument(&self, instrument: BinanceInstrument) -> Result<(), YuError> {
         let conn = self.provider.acquire()?;
         let order_types = format!(
@@ -572,21 +602,26 @@ impl BNInstrumentRepositoryTrait for BNInstrumentRepositoryImpl {
             return Ok(None);
         };
 
-        Ok(Some(BinanceInstrument {
-            id: row.get(0)?,
-            symbol: row.get(1)?,
-            status: row.get(2)?,
-            base_asset: row.get(3)?,
-            base_asset_precision: row.get(4)?,
-            quote_asset: row.get(5)?,
-            quote_asset_precision: row.get(6)?,
-            order_types: read_order_types(row.get(7)?)?,
-            symbol_type: InstrumentType::from_symbol_type(&row.get::<_, String>(8)?)
-                .ok_or_else(|| YuError::new("unsupported bn_instruments.symbol_type"))?,
-            on_board_time: row.get::<_, Option<i64>>(9)?.map(|time| time as u64),
-            filters: serde_json::from_str(&row.get::<_, String>(10)?)?,
-        }))
+        Ok(Some(row_to_binance_instrument(row)?))
     }
+}
+
+/// 将数据库查询行映射为 BinanceInstrument
+fn row_to_binance_instrument(row: &duckdb::Row<'_>) -> Result<BinanceInstrument, YuError> {
+    Ok(BinanceInstrument {
+        id: row.get(0)?,
+        symbol: row.get(1)?,
+        status: row.get(2)?,
+        base_asset: row.get(3)?,
+        base_asset_precision: row.get(4)?,
+        quote_asset: row.get(5)?,
+        quote_asset_precision: row.get(6)?,
+        order_types: read_order_types(row.get(7)?)?,
+        symbol_type: InstrumentType::from_symbol_type(&row.get::<_, String>(8)?)
+            .ok_or_else(|| YuError::new("unsupported bn_instruments.symbol_type"))?,
+        on_board_time: row.get::<_, Option<i64>>(9)?.map(|time| time as u64),
+        filters: serde_json::from_str(&row.get::<_, String>(10)?)?,
+    })
 }
 
 impl BNInstrumentRepositoryImpl {
@@ -611,20 +646,7 @@ impl BNInstrumentRepositoryImpl {
         let mut instruments = Vec::new();
 
         while let Some(row) = rows.next()? {
-            instruments.push(BinanceInstrument {
-                id: row.get(0)?,
-                symbol: row.get(1)?,
-                status: row.get(2)?,
-                base_asset: row.get(3)?,
-                base_asset_precision: row.get(4)?,
-                quote_asset: row.get(5)?,
-                quote_asset_precision: row.get(6)?,
-                order_types: read_order_types(row.get(7)?)?,
-                symbol_type: InstrumentType::from_symbol_type(&row.get::<_, String>(8)?)
-                    .ok_or_else(|| YuError::new("unsupported bn_instruments.symbol_type"))?,
-                on_board_time: row.get::<_, Option<i64>>(9)?.map(|time| time as u64),
-                filters: serde_json::from_str(&row.get::<_, String>(10)?)?,
-            });
+            instruments.push(row_to_binance_instrument(row)?);
         }
 
         Ok(instruments)

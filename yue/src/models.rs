@@ -28,7 +28,7 @@ pub const USDT_TEXT: &str = "USDT";
 ///
 pub const DEFAULT_START_TIMESTAMP: UnixTimeStamp = 1577836800000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InstrumentType {
     Option,
     Spot,

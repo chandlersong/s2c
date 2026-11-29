@@ -92,7 +92,7 @@ pub struct SwapExchangeSymbol {
     pub trigger_protect: Option<String>,
     #[serde(rename = "filters")]
     /// 交易对级过滤器数组
-    pub filters: Vec<ExchangeFilter>,
+    pub filters: serde_json::Value,
     #[serde(rename = "orderTypes")]
     /// 支持的订单类型数组
     pub order_types: Vec<String>,

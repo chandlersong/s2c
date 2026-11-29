@@ -20,7 +20,7 @@ pub const SWAP_TEXT: &str = "PERPETUAL";
 
 pub const TRADIFI_PERPETUAL_TEXT: &str = "TRADIFI_PERPETUAL";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BinanceInstrument {
     pub id: i64,
     pub symbol: String,
@@ -55,7 +55,7 @@ impl BinanceInstrument {
             order_types: symbol.order_types.clone(),
             symbol_type: InstrumentType::Spot,
             on_board_time: None,
-            filters: serde_json::to_value(&symbol.filters)?,
+            filters: symbol.filters.clone(),
         })
     }
 
@@ -78,7 +78,7 @@ impl BinanceInstrument {
             order_types: symbol.order_types.clone(),
             symbol_type,
             on_board_time: symbol.onboard_date,
-            filters: serde_json::to_value(&symbol.filters)?,
+            filters: symbol.filters.clone(),
         })
     }
 
@@ -1012,13 +1012,12 @@ mod tests {
             cancel_replace_allowed: true,
             is_spot_trading_allowed: true,
             is_margin_trading_allowed: true,
-            filters: serde_json::from_value(serde_json::json!([{
+            filters: serde_json::json!([{
                 "filterType": "PRICE_FILTER",
                 "minPrice": "0.01000000",
                 "maxPrice": "100000.00000000",
                 "tickSize": "0.01000000"
-            }]))
-            .unwrap(),
+            }]),
             permissions: vec!["SPOT".to_string()],
             default_self_trade_prevention_mode: "NONE".to_string(),
             allowed_self_trade_prevention_modes: vec!["NONE".to_string()],
@@ -1067,13 +1066,12 @@ mod tests {
             underlying_sub_type: None,
             settle_plan: None,
             trigger_protect: None,
-            filters: serde_json::from_value(serde_json::json!([{
+            filters: serde_json::json!([{
                 "filterType": "LOT_SIZE",
                 "minQty": "0.001",
                 "maxQty": "1000",
                 "stepSize": "0.001"
-            }]))
-            .unwrap(),
+            }]),
             order_types: vec!["LIMIT".to_string()],
             time_in_force: None,
             liquidation_fee: None,

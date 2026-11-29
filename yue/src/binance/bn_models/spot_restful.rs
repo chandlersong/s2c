@@ -134,7 +134,7 @@ pub struct ExchangeSymbol {
     /// 是否允许保证金交易
     pub is_margin_trading_allowed: bool,
     /// 交易对级过滤器数组
-    pub filters: Vec<ExchangeFilter>,
+    pub filters: serde_json::Value,
     /// 交易对权限数组
     pub permissions: Vec<String>,
     #[serde(rename = "defaultSelfTradePreventionMode")]
