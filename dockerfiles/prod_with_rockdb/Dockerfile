@@ -1,7 +1,7 @@
 # =============================================
 # Chef Stage
 # =============================================
-FROM chandlersong/rocksdb:bookworm-slim-9.9.3 AS rocksdb
+FROM chandlersong/rocksdb:bookworm-slim-1.100 AS rocksdb
 
 FROM chandlersong/rust_ci:1.100-slim-bookworm AS builder
 WORKDIR /app

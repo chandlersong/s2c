@@ -18,6 +18,7 @@ const LIST_ALL_INSTRUMENTS_SQL: &str = r#"
         tick_size
     FROM backtest_binance_instruments
     WHERE instrument_type = $1
+    and quote_asset = $2
     ORDER BY inst_id
 "#;
 
@@ -28,7 +29,11 @@ fn view_instrument_type(instrument_type: BinanceInstrumentType) -> String {
 #[cfg_attr(any(test, feature = "mockable"), mockall::automock)]
 #[async_trait]
 pub trait BacktestBinanceInstrumentRepositoryTrait {
-    async fn list_all_instruments(&self, instrument_type: BinanceInstrumentType) -> Result<Vec<BacktestBinanceInstrumentPo>, YuError>;
+    async fn list_all_instruments(
+        &self,
+        instrument_type: BinanceInstrumentType,
+        quote_asset: &str,
+    ) -> Result<Vec<BacktestBinanceInstrumentPo>, YuError>;
 }
 
 pub type BacktestBinanceInstrumentRepository = Arc<dyn BacktestBinanceInstrumentRepositoryTrait + Send + Sync>;
@@ -39,9 +44,14 @@ pub struct BacktestBinanceInstrumentRepositoryImpl {
 
 #[async_trait]
 impl BacktestBinanceInstrumentRepositoryTrait for BacktestBinanceInstrumentRepositoryImpl {
-    async fn list_all_instruments(&self, instrument_type: BinanceInstrumentType) -> Result<Vec<BacktestBinanceInstrumentPo>, YuError> {
+    async fn list_all_instruments(
+        &self,
+        instrument_type: BinanceInstrumentType,
+        quote_asset: &str,
+    ) -> Result<Vec<BacktestBinanceInstrumentPo>, YuError> {
         Ok(sqlx::query_as::<_, BacktestBinanceInstrumentPo>(LIST_ALL_INSTRUMENTS_SQL)
             .bind(view_instrument_type(instrument_type))
+            .bind(quote_asset)
             .fetch_all(&self.pg_pool)
             .await?)
     }
@@ -78,6 +88,6 @@ mod tests {
         pg_pool.close().await;
         let repository = BacktestBinanceInstrumentRepositoryImpl::new(pg_pool);
 
-        assert!(repository.list_all_instruments(BinanceInstrumentType::Spot).await.is_err());
+        assert!(repository.list_all_instruments(BinanceInstrumentType::Spot, "USDT").await.is_err());
     }
 }

@@ -23,7 +23,7 @@ use yu::config::get_config;
 use yu::errors::YuError;
 use yu::models::BacktestInst;
 use yu::postgresql_db::get_sync_client_pg_pool_sync;
-use yue::models::{Decimal, HistoryInterval};
+use yue::models::{Decimal, HistoryInterval, USDT_TEXT};
 
 /// 将 DataFrame 写入指定 Parquet 路径，不存在父目录时自动创建。
 ///
@@ -80,7 +80,7 @@ async fn load_or_cache_data(pg_pool: PgPool, position_cache: &Path, market_cache
 /// - `raw_instruments`: 查询得到的 Binance 现货合约 PO 列表。
 async fn load_spot_instruments(pg_pool: PgPool) -> Result<HashMap<u64, BacktestInst>, YuError> {
     let repository = BacktestBinanceInstrumentRepositoryImpl::new(pg_pool);
-    let raw_instruments = repository.list_all_instruments(BinanceInstrumentType::Spot).await?;
+    let raw_instruments = repository.list_all_instruments(BinanceInstrumentType::Spot, USDT_TEXT).await?;
     Ok(raw_instruments.into_iter().map(|po| (po.inst_id, Box::new(po) as BacktestInst)).collect())
 }
 
