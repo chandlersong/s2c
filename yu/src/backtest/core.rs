@@ -3,7 +3,7 @@
 //! 1. 回测的核心类和trait的定义。
 //! 2. 通用的一些实现。
 //!
-//!  其实策略，本质的问题和BacktestCoreTrait是一致的。
+//! 其实策略，本质的问题和BacktestCoreTrait是一致的。
 //! 但是不同类型的策略统一调度的场景还是挺多的。
 //! 1. 实盘。
 //! 2，回测时候的混合策略。
@@ -14,12 +14,26 @@
 //! 2. 一些订单流类，或者拨头皮类策略，主要是做一些高频的策略。
 //! 3. 期权类策略
 //!
-//! # 规则
-//! 1. 所有的instrument在内部运算时，皆以inst_id为其唯一的标识。
+//!
+//!
+//!
 //!
 //!
 //! # 业务设计
-//
+//! 在设计中，主要的目的还是为了模块化。但是模块化，会碰到下面几个问题。
+//! 1. 抽象的每一步，其实很难定义成标准化接口。因为不同的策略，完全可能有不同的接口。
+//! 2. 抽象的过程，实盘和回测，其实会有很大的不同。
+//!
+//! 所以定义了以下规则。
+//! # 规则
+//! 1. 所有的instrument在内部运算时，皆以inst_id为其唯一的标识。
+//! 2. 所有的功能需要，统一以组件的形式提供。
+//! 3. 每个抽象的之间的协议，传递的参数，都以dataframe的形式传递。
+//!     - 尽量列出自己的输出列名。和必须有的输入列名。
+//!
+//! # 例子
+//! yu/examples/backtest_simple_example.rs
+//!
 //! ## 向量模式和序列模式
 //! 就是一把算出所有，还是一个tick，一个tick来算。
 //! 其实前向量模式，只是快，而且实现简单，序列模式复杂，但是比较适合实盘。
@@ -78,7 +92,11 @@ pub trait EngineTrait {
 ///
 ///
 ///
-pub trait ReturnCalculateTrait {}
+pub trait ReturnCalculateTrait {
+    fn export_columns(&self) -> Result<Vec<String>, YuError> {
+        Ok(vec![])
+    }
+}
 
 ///
 /// 这里为了迎合策略的两种方式。所以来说，做了这种处理。
@@ -87,7 +105,7 @@ pub trait ReturnCalculateTrait {}
 pub trait SequenceDataFeedTrait {
     type Entry: Clone + Send;
 
-    async fn get_steam(&self) -> Result<impl Stream<Item = Self::Entry>, YuError>;
+    async fn get_stream(&self) -> Result<impl Stream<Item = Self::Entry>, YuError>;
 }
 
 #[async_trait]
@@ -95,9 +113,7 @@ pub trait BatchDataFeedTrait {
     ///
     /// 方便后续的校验和调度
     ///
-    fn columns(&self) -> Result<Vec<String>, YuError> {
-        Ok(vec![])
-    }
+    fn export_columns(&self) -> Result<Vec<String>, YuError>;
 
     ///
     /// 这里不用而是用Dataframe，主要是在处理的时候，往往是多维度的。有时候处理要基于时间，有时候要基于instrument。
@@ -110,6 +126,14 @@ pub trait BatchDataFeedTrait {
     /// 1. 币安的数据，1000小时大概10M，5000小时12.66 MB。时间倒是一样的。
     ///
     async fn get_all_data(&self) -> Result<DataFrame, YuError>;
+}
+
+pub trait StrategyTrait {
+    fn export_columns(&self) -> Result<Vec<String>, YuError>;
+
+    fn expected_columns(&self) -> Result<Vec<String>, YuError> {
+        Ok(vec![])
+    }
 }
 
 pub type BatchDataFeed = Box<dyn BatchDataFeedTrait + Send + Sync>;

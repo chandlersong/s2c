@@ -31,7 +31,7 @@ impl SpotHourlyDataFeed {
 
 #[async_trait]
 impl BatchDataFeedTrait for SpotHourlyDataFeed {
-    fn columns(&self) -> Result<Vec<String>, YuError> {
+    fn export_columns(&self) -> Result<Vec<String>, YuError> {
         Ok(vec![
             "id".to_string(),
             "inst_id".to_string(),

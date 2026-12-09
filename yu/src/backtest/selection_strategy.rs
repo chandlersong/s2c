@@ -52,11 +52,6 @@ pub trait BatchSelectStrategyTrait {
     /// 返回的是一个position的DataFrame，里面包含了选择的标的和笔记持仓比例
     ///
     async fn select(&self, klines: &DataFrame) -> Result<DataFrame, YuError>;
-
-    ///
-    /// 方法select的参数，kline必须要有的列。可以多，但是不能少。
-    ///
-    fn must_existing_columns(&self) -> Vec<String>;
 }
 
 pub type BatchSelectionStrategy = Arc<dyn BatchSelectStrategyTrait + Send + Sync>;
@@ -103,7 +98,8 @@ impl EngineTrait for BatchSelectionEngine {
 }
 
 pub mod demo {
-    use crate::backtest::selection_strategy::{BatchSelectionStrategy, SelectionConfig};
+    use crate::backtest::core::StrategyTrait;
+    use crate::backtest::selection_strategy::{BatchSelectionStrategy, SelectionConfig, position_summary_lines};
     use crate::errors::YuError;
     use async_trait::async_trait;
     use polars::prelude::{DataFrame, NamedFrom, Series};
@@ -124,45 +120,33 @@ pub mod demo {
         }
     }
 
-    #[cfg(test)]
-    mod position_summary_tests {
-        use super::*;
-        use polars::prelude::{NamedFrom, Series};
-
-        // 测试目的：验证相同时间戳的持仓合并打印，且不同时间戳按先后分行。
-        // 准备数据/过程：构造两个时间戳、三条持仓的DataFrame并生成摘要行。
-        // 预期结果：相同时间戳的inst_id和position_ratio出现在同一行，另一个时间戳单独一行。
-        #[test]
-        fn groups_position_summaries_by_timestamp() {
-            let positions = DataFrame::new(vec![
-                Series::new("time_stamp".into(), vec![0_i64, 0, 3_600_000]).into(),
-                Series::new("inst_id".into(), vec![11_i64, 22, 33]).into(),
-                Series::new("position_ratio".into(), vec![0.25_f64, -0.5, 0.25]).into(),
-                Series::new("direction".into(), vec![1_i32, -1, 1]).into(),
+    impl StrategyTrait for SelectionDemoStrategy {
+        fn export_columns(&self) -> Result<Vec<String>, YuError> {
+            Ok(vec![
+                "time_stamp".to_string(),
+                "inst_id".to_string(),
+                "position_ratio".to_string(),
+                "direction".to_string(),
             ])
-            .unwrap();
-
-            let lines = super::super::position_summary_lines(&positions).unwrap();
-
-            assert_eq!(
-                lines,
-                vec![
-                    "1970-01-01 00:00:00.000 UTC: inst_id=11, position_ratio=0.25; inst_id=22, position_ratio=-0.5",
-                    "1970-01-01 01:00:00.000 UTC: inst_id=33, position_ratio=0.25",
-                ]
-            );
         }
 
-        // 测试目的：验证摘要DataFrame缺少必要列时不会静默跳过打印。
-        // 准备数据/过程：构造只有time_stamp列的DataFrame并生成摘要行。
-        // 预期结果：返回包含缺失inst_id列信息的错误。
-        #[test]
-        fn position_summary_returns_error_when_column_is_missing() {
-            let positions = DataFrame::new(vec![Series::new("time_stamp".into(), vec![0_i64]).into()]).unwrap();
-
-            let error = super::super::position_summary_lines(&positions).unwrap_err();
-
-            assert!(error.to_string().contains("inst_id"));
+        fn expected_columns(&self) -> Result<Vec<String>, YuError> {
+            Ok(vec![
+                "id".to_string(),
+                "inst_id".to_string(),
+                "candle_begin_time".to_string(),
+                "window_end".to_string(),
+                "open".to_string(),
+                "high".to_string(),
+                "low".to_string(),
+                "close".to_string(),
+                "volume".to_string(),
+                "quote_volume".to_string(),
+                "number_of_trades".to_string(),
+                "taker_buy_base_asset_volume".to_string(),
+                "taker_buy_quote_asset_volume".to_string(),
+                "close_time".to_string(),
+            ])
         }
     }
 
@@ -264,25 +248,6 @@ pub mod demo {
                 Series::new("direction".into(), directions).into(),
             ])?)
         }
-
-        fn must_existing_columns(&self) -> Vec<String> {
-            vec![
-                "id".to_string(),
-                "inst_id".to_string(),
-                "candle_begin_time".to_string(),
-                "window_end".to_string(),
-                "open".to_string(),
-                "high".to_string(),
-                "low".to_string(),
-                "close".to_string(),
-                "volume".to_string(),
-                "quote_volume".to_string(),
-                "number_of_trades".to_string(),
-                "taker_buy_base_asset_volume".to_string(),
-                "taker_buy_quote_asset_volume".to_string(),
-                "close_time".to_string(),
-            ]
-        }
     }
 
     #[cfg(test)]
@@ -378,5 +343,41 @@ pub mod demo {
 
             assert!(error.to_string().contains("candle_begin_time"));
         }
+    }
+
+    // 测试目的：验证相同时间戳的持仓合并打印，且不同时间戳按先后分行。
+    // 准备数据/过程：构造两个时间戳、三条持仓的DataFrame并生成摘要行。
+    // 预期结果：相同时间戳的inst_id和position_ratio出现在同一行，另一个时间戳单独一行。
+    #[test]
+    fn groups_position_summaries_by_timestamp() {
+        let positions = DataFrame::new(vec![
+            Series::new("time_stamp".into(), vec![0_i64, 0, 3_600_000]).into(),
+            Series::new("inst_id".into(), vec![11_i64, 22, 33]).into(),
+            Series::new("position_ratio".into(), vec![0.25_f64, -0.5, 0.25]).into(),
+            Series::new("direction".into(), vec![1_i32, -1, 1]).into(),
+        ])
+        .unwrap();
+
+        let lines = position_summary_lines(&positions).unwrap();
+
+        assert_eq!(
+            lines,
+            vec![
+                "1970-01-01 00:00:00.000 UTC: inst_id=11, position_ratio=0.25; inst_id=22, position_ratio=-0.5",
+                "1970-01-01 01:00:00.000 UTC: inst_id=33, position_ratio=0.25",
+            ]
+        );
+    }
+
+    // 测试目的：验证摘要DataFrame缺少必要列时不会静默跳过打印。
+    // 准备数据/过程：构造只有time_stamp列的DataFrame并生成摘要行。
+    // 预期结果：返回包含缺失inst_id列信息的错误。
+    #[test]
+    fn position_summary_returns_error_when_column_is_missing() {
+        let positions = DataFrame::new(vec![Series::new("time_stamp".into(), vec![0_i64]).into()]).unwrap();
+
+        let error = position_summary_lines(&positions).unwrap_err();
+
+        assert!(error.to_string().contains("inst_id"));
     }
 }

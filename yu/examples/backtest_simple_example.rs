@@ -4,7 +4,7 @@
 
 use li::tools::logs::setup_logger;
 use log::{LevelFilter, info};
-use polars::prelude::{DataFrame, ParquetReader, ParquetWriter, SerReader};
+use polars::prelude::{DataFrame, ParquetWriter};
 use rust_decimal::dec;
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -39,37 +39,6 @@ fn write_parquet(path: &Path, df: &mut DataFrame) -> Result<(), YuError> {
     let file = File::create(path)?;
     ParquetWriter::new(file).finish(df)?;
     Ok(())
-}
-
-/// 优先从本地 Parquet 缓存加载选币仓位与 K 线行情；若缓存缺失则从数据库拉取并落盘缓存。
-///
-/// # 参数与中间值
-/// - `pg_pool`: PostgreSQL 连接池。
-/// - `position_cache`: 选币仓位结果缓存文件路径。
-/// - `market_cache`: K 线行情缓存文件路径。
-/// - `position_df` / `market_df`: 读取或新生成并写入缓存的仓位与行情 DataFrame。
-/// - `data_feed` / `demo_strategy`: 现货小时行情数据源与 demo 选币策略。
-async fn load_or_cache_data(pg_pool: PgPool, position_cache: &Path, market_cache: &Path) -> Result<(DataFrame, DataFrame), YuError> {
-    // 若仓位与行情缓存文件同时存在，则直接读取以保证两者时间范围与标的对齐。
-    if position_cache.exists() && market_cache.exists() {
-        info!("Loading cached position {:?} and market {:?}...", position_cache, market_cache);
-        let position_df = ParquetReader::new(File::open(position_cache)?).finish()?;
-        let market_df = ParquetReader::new(File::open(market_cache)?).finish()?;
-        return Ok((position_df, market_df));
-    }
-
-    // 拉取全量小时 K 线行情，并运行 demo 选币策略生成仓位比例表。
-    info!("Cache incomplete or missing, fetching market data and running selection strategy...");
-    let data_feed = SpotHourlyDataFeed::new(0, pg_pool, 5000);
-    let mut market_df = data_feed.get_all_data().await?;
-    let demo_strategy = SelectionDemoStrategy::new_for_demo();
-    let mut position_df = demo_strategy.select(&market_df).await?;
-
-    // 将生成的仓位与行情表分别落盘缓存，供后续直接复用回测。
-    write_parquet(position_cache, &mut position_df)?;
-    write_parquet(market_cache, &mut market_df)?;
-    info!("Cached position to {:?} and market to {:?}", position_cache, market_cache);
-    Ok((position_df, market_df))
 }
 
 /// 从 PostgreSQL 加载 Binance 现货回测合约规则并按 `inst_id` 建立映射。
@@ -136,26 +105,31 @@ async fn main() -> Result<(), YuError> {
     setup_logger(Some(LevelFilter::Warn), special_log)?;
     let _app_config = get_config();
     let pg_pool = get_sync_client_pg_pool_sync()?;
+    let backtest_config = BacktestConfig::new(dec!(0.001), dec!(0.01));
 
-    // 准备回测输入数据（选币仓位比例、小时 K 线行情与现货合约规则）。
-    let position_cache = Path::new("testdata/cache/backtest_simple_result.parquet");
-    let market_cache = Path::new("testdata/cache/backtest_simple_market.parquet");
-    let (position_data, market_data) = load_or_cache_data(pg_pool.clone(), position_cache, market_cache).await?;
+    //step 1: 读取 Binance 现货行情数据与选币策略生成的仓位比例 DataFrame。
+    let data_feed = SpotHourlyDataFeed::new(0, pg_pool.clone(), 5000);
     let instruments = load_spot_instruments(pg_pool).await?;
+    let market_df = data_feed.get_all_data().await?;
+
+    //step 2: 选择策略，生成仓位比例 DataFrame。
+    let demo_strategy = SelectionDemoStrategy::new_for_demo();
+    let position_df = demo_strategy.select(&market_df).await?;
+
     info!(
         "Loaded inputs: position_rows={}, market_rows={}, spot_instruments={}",
-        position_data.height(),
-        market_data.height(),
+        position_df.height(),
+        market_df.height(),
         instruments.len()
     );
 
-    // 组装 BatchCalculateReturn 并执行全周期回测收益计算。
-    let backtest_config = BacktestConfig::new(dec!(0.001), dec!(0.01));
+    //step 3: 通过仓位计算收益
+
     let amount_calculator = new_one_tick_amount_calculator(backtest_config);
     let leverage_calculator = new_static_leverage(Decimal::ONE);
     let return_calculator = BatchCalculateReturn::new(HistoryInterval::OneHour, instruments, amount_calculator, leverage_calculator);
     let initial_amount = Decimal::from(10000);
-    let backtest_result = return_calculator.calculate(initial_amount, &position_data, &market_data)?;
+    let backtest_result = return_calculator.calculate(initial_amount, &position_df, &market_df)?;
 
     // 打印完整回测账本汇总结果。
     log_backtest_summary(&backtest_result);
