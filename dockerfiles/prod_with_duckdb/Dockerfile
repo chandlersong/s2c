@@ -19,10 +19,9 @@ RUN mkdir -p yue/src li/src yu/src && \
     # yue is a workspace library dependency and must provide a lib target (lib.rs). \
     # Otherwise cargo will warn: "ignoring invalid dependency `yue` which is missing a lib target". \
     echo "pub fn __dummy_yue_lib() {}" > yue/src/lib.rs && \
-    echo "pub fn __dummy_yue_lib() {}" > li/src/lib.rs && \
-    echo "fn main() {}" > li/src/lib.rs && \
-    echo "fn main() {}" > yue/src/lib.rs && \
+    echo "pub fn __dummy_li_lib() {}" > li/src/lib.rs && \
     echo "pub fn __dummy_yu_lib() {}" > yu/src/lib.rs && \
+    echo "pub fn __dummy_yu_lib() {}" > s2c/src/lib.rs && \
     echo "fn main() {}" > yu/src/main.rs
 RUN cargo chef prepare --recipe-path recipe.json
 
