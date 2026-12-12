@@ -20,6 +20,7 @@
       <sourceFolder url="file://$MODULE_DIR$/yu/examples" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/yu/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/yu/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/s2c/src" isTestSource="false" />
       <excludeFolder url="file://$MODULE_DIR$/.idea/httpRequests" />
       <excludeFolder url="file://$MODULE_DIR$/conf" />
       <excludeFolder url="file://$MODULE_DIR$/target" />

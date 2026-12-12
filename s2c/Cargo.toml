@@ -1,0 +1,13 @@
+[package]
+name = "s2c"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+yue = { package = "s2c-yue", version = "0.1.0", path = "../yue" }
+li = { package = "s2c-li", version = "0.1.0", path = "../li" }
+yu = { package = "s2c-yu", version = "0.1.0", path = "../yu" }
+
+[features]
+default = []
+mockable = ["yue/mockable", "li/mockable", "yu/mockable"]

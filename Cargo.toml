@@ -7,6 +7,7 @@ members = [
     "yue",
     "li",
     "yu",
+    "s2c",
 ]
 
 
