@@ -12,16 +12,16 @@ COPY Cargo.toml Cargo.lock ./
 COPY yue/Cargo.toml yue/Cargo.toml
 COPY li/Cargo.toml li/Cargo.toml
 COPY yu/Cargo.toml yu/Cargo.toml
-
+COPY s2c/Cargo.toml s2c/Cargo.toml
 
 # Create dummy source files to build dependencies
-RUN mkdir -p yue/src li/src yu/src && \
+RUN mkdir -p yue/src li/src yu/src s2c/src && \
     # yue is a workspace library dependency and must provide a lib target (lib.rs). \
     # Otherwise cargo will warn: "ignoring invalid dependency `yue` which is missing a lib target". \
     echo "pub fn __dummy_yue_lib() {}" > yue/src/lib.rs && \
     echo "pub fn __dummy_li_lib() {}" > li/src/lib.rs && \
     echo "pub fn __dummy_yu_lib() {}" > yu/src/lib.rs && \
-    echo "pub fn __dummy_yu_lib() {}" > s2c/src/lib.rs && \
+    echo "pub fn __dummy_s2c_lib() {}" > s2c/src/lib.rs && \
     echo "fn main() {}" > yu/src/main.rs
 RUN cargo chef prepare --recipe-path recipe.json
 

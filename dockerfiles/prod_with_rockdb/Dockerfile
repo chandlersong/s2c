@@ -21,12 +21,13 @@ COPY Cargo.toml Cargo.lock ./
 COPY yue/Cargo.toml yue/Cargo.toml
 COPY li/Cargo.toml li/Cargo.toml
 COPY yu/Cargo.toml yu/Cargo.toml
+COPY s2c/Cargo.toml s2c/Cargo.toml
 
 RUN mkdir -p yue/src li/src yu/src && \
     echo "pub fn __dummy_li_lib() {}" > li/src/lib.rs && \
     echo "pub fn __dummy_yue_lib() {}" > yue/src/lib.rs && \
     echo "pub fn __dummy_yu_lib() {}" > yu/src/lib.rs && \
-    echo "pub fn __dummy_yu_lib() {}" > s2c/src/lib.rs && \
+    echo "pub fn __dummy_s2c_lib() {}" > s2c/src/lib.rs && \
     echo "fn main() {}" > yu/src/main.rs
 RUN cargo chef prepare --recipe-path recipe.json
 
