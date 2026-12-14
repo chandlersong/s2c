@@ -99,7 +99,7 @@ impl EngineTrait for BatchSelectionEngine {
 
 pub mod demo {
     use crate::backtest::core::StrategyTrait;
-    use crate::backtest::selection_strategy::{BatchSelectionStrategy, SelectionConfig, position_summary_lines};
+    use crate::backtest::selection_strategy::{BatchSelectionStrategy, SelectionConfig};
     use crate::errors::YuError;
     use async_trait::async_trait;
     use polars::prelude::{DataFrame, NamedFrom, Series};
@@ -350,6 +350,7 @@ pub mod demo {
     // 预期结果：相同时间戳的inst_id和position_ratio出现在同一行，另一个时间戳单独一行。
     #[test]
     fn groups_position_summaries_by_timestamp() {
+        use crate::backtest::selection_strategy::position_summary_lines;
         let positions = DataFrame::new(vec![
             Series::new("time_stamp".into(), vec![0_i64, 0, 3_600_000]).into(),
             Series::new("inst_id".into(), vec![11_i64, 22, 33]).into(),
@@ -374,6 +375,7 @@ pub mod demo {
     // 预期结果：返回包含缺失inst_id列信息的错误。
     #[test]
     fn position_summary_returns_error_when_column_is_missing() {
+        use crate::backtest::selection_strategy::position_summary_lines;
         let positions = DataFrame::new(vec![Series::new("time_stamp".into(), vec![0_i64]).into()]).unwrap();
 
         let error = position_summary_lines(&positions).unwrap_err();

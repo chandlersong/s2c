@@ -4,12 +4,9 @@
 
 use li::tools::logs::setup_logger;
 use log::{LevelFilter, info};
-use polars::prelude::{DataFrame, ParquetWriter};
 use rust_decimal::dec;
 use sqlx::PgPool;
 use std::collections::HashMap;
-use std::fs::File;
-use std::path::Path;
 use yu::backtest::binance::pg_datafeed::SpotHourlyDataFeed;
 use yu::backtest::binance::pg_repository::{BacktestBinanceInstrumentRepositoryImpl, BacktestBinanceInstrumentRepositoryTrait};
 use yu::backtest::core::BatchDataFeedTrait;
@@ -24,22 +21,6 @@ use yu::errors::YuError;
 use yu::models::BacktestInst;
 use yu::postgresql_db::get_sync_client_pg_pool_sync;
 use yue::models::{Decimal, HistoryInterval, USDT_TEXT};
-
-/// 将 DataFrame 写入指定 Parquet 路径，不存在父目录时自动创建。
-///
-/// # 参数与中间值
-/// - `path`: 目标 Parquet 文件路径。
-/// - `df`: 待写入的 DataFrame。
-/// - `parent`: 目标文件的父目录路径。
-/// - `file`: 创建后的输出文件句柄。
-fn write_parquet(path: &Path, df: &mut DataFrame) -> Result<(), YuError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let file = File::create(path)?;
-    ParquetWriter::new(file).finish(df)?;
-    Ok(())
-}
 
 /// 从 PostgreSQL 加载 Binance 现货回测合约规则并按 `inst_id` 建立映射。
 ///

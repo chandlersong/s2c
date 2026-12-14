@@ -320,14 +320,19 @@ pub(crate) static CONFIG: OnceLock<AppConfig> = OnceLock::new();
 
 pub fn get_config() -> &'static AppConfig {
     CONFIG.get_or_init(|| {
-        let default_path = "config.toml";
+        let default_path = "config.yaml";
         let config_path = env::var("CONFIG_PATH").unwrap_or_else(|_| default_path.to_string());
         if !Path::new(&config_path).exists() {
             panic!("配置文件不存在: {}", config_path);
         }
         Config::builder()
             .add_source(config::File::with_name(&config_path))
-            .add_source(config::Environment::with_prefix("YU").try_parsing(true).separator("_"))
+            .add_source(
+                config::Environment::with_prefix("YU")
+                    .prefix_separator("_")
+                    .separator("__")
+                    .try_parsing(true),
+            )
             .build()
             .expect("Failed to build config")
             .try_deserialize::<AppConfig>()
