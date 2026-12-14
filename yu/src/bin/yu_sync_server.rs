@@ -17,6 +17,13 @@ use yue::http_client::init_http_client;
 #[tokio::main]
 async fn main() -> Result<(), YuError> {
     let app_config = get_config();
+    let mut special_log = HashMap::new();
+    let log_in_config = app_config.log_level.as_deref();
+    special_log.insert("yu_sync_server".to_string(), parse_level(log_in_config));
+    special_log.insert("yu".to_string(), parse_level(log_in_config));
+    special_log.insert("yue".to_string(), parse_level(log_in_config));
+    special_log.insert("li".to_string(), parse_level(log_in_config));
+    setup_logger(Some(LevelFilter::Warn), special_log)?;
 
     let sync_server_config = match &app_config.sync_server {
         None => {
@@ -34,17 +41,10 @@ async fn main() -> Result<(), YuError> {
     } else {
         init_http_client(None);
     }
-    let mut special_log = HashMap::new();
     if let Err(e) = initial_polymarket_tables(None) {
         error!("Error polymarket initial tables: {}", e);
         return Err(e);
     }
-    let log_in_config = app_config.log_level.as_deref();
-    special_log.insert("yu_sync_server".to_string(), parse_level(log_in_config));
-    special_log.insert("yu".to_string(), parse_level(log_in_config));
-    special_log.insert("yue".to_string(), parse_level(log_in_config));
-    special_log.insert("li".to_string(), parse_level(log_in_config));
-    setup_logger(Some(LevelFilter::Warn), special_log)?;
 
     let mut instrument_services: Vec<SyncInstrumentService> = vec![];
     let (history_tx, history_rx) = mpsc::channel::<HistoryEntry>(10000);

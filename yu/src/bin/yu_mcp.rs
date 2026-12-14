@@ -13,7 +13,8 @@ async fn main() {
     let app_config = get_config();
 
     let mut special_log = HashMap::new();
-    special_log.insert("mingluan".to_string(), LevelFilter::Info);
+    special_log.insert("yu_mcp".to_string(), LevelFilter::Info);
+    special_log.insert("yu".to_string(), LevelFilter::Info);
     special_log.insert("yue".to_string(), LevelFilter::Info);
     special_log.insert("li".to_string(), LevelFilter::Info);
     setup_logger(Some(LevelFilter::Warn), special_log).unwrap();

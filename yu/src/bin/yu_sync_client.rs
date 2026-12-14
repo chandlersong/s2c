@@ -19,13 +19,6 @@ use yue::http_client::init_http_client;
 #[tokio::main]
 async fn main() -> Result<(), YuError> {
     let app_config = get_config();
-    let proxy = app_config.proxy_url.clone();
-    if let Some(url_proxy) = proxy {
-        info!("Using proxy: {}", url_proxy);
-        init_http_client(Some(&url_proxy));
-    } else {
-        init_http_client(None);
-    }
     let mut special_log = HashMap::new();
     let log_in_config = app_config.log_level.as_deref();
     special_log.insert("yu_sync_client".to_string(), parse_level(log_in_config));
@@ -33,6 +26,14 @@ async fn main() -> Result<(), YuError> {
     special_log.insert("yue".to_string(), parse_level(log_in_config));
     special_log.insert("li".to_string(), parse_level(log_in_config));
     setup_logger(Some(LevelFilter::Warn), special_log)?;
+
+    let proxy = app_config.proxy_url.clone();
+    if let Some(url_proxy) = proxy {
+        info!("Using proxy: {}", url_proxy);
+        init_http_client(Some(&url_proxy));
+    } else {
+        init_http_client(None);
+    }
     initial_grpc_client_tables(None).await?;
 
     let client_service = Arc::new(SyncClientService::for_production()?);
