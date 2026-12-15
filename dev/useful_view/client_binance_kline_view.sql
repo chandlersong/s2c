@@ -1,317 +1,177 @@
-CREATE OR REPLACE VIEW binance_spot_kline_rolling_1h AS
-WITH rolling AS (
-    SELECT
-        LAST_VALUE(id) OVER w AS id,
-        inst_id,
-        candle_begin_time,
-        FIRST_VALUE(open) OVER w AS open,
-        MAX(high) OVER w AS high,
-        MIN(low) OVER w AS low,
-        LAST_VALUE(close) OVER w AS close,
-        SUM(volume) OVER w AS volume,
-        SUM(quote_volume) OVER w AS quote_volume,
-        (SUM(number_of_trades) OVER w)::BIGINT AS number_of_trades,
-        SUM(taker_buy_base_asset_volume) OVER w AS taker_buy_base_asset_volume,
-        SUM(taker_buy_quote_asset_volume) OVER w AS taker_buy_quote_asset_volume,
-        LAST_VALUE(close_time) OVER w AS close_time,
-        MAX(interval) OVER w AS interval,
-        FIRST_VALUE(first_trade_id) OVER w AS first_trade_id,
-        LAST_VALUE(last_trade_id) OVER w AS last_trade_id,
-        LAST_VALUE(batch_timestamp) OVER w AS batch_timestamp,
-        COUNT(*) OVER w AS minute_count,
-        EXTRACT(MINUTE FROM candle_begin_time)::INTEGER AS minute_index
-    FROM binance_spot_kline_history
-    WINDOW w AS (
-        PARTITION BY inst_id
-        ORDER BY candle_begin_time
-        RANGE BETWEEN INTERVAL '59 minutes' PRECEDING AND CURRENT ROW
-    )
-)
-SELECT
-    id,
-    inst_id,
-    candle_begin_time - INTERVAL '59 minutes' AS candle_begin_time,
-    candle_begin_time + INTERVAL '1 minute' AS window_end,
-    open,
-    high,
-    low,
-    close,
-    volume,
-    quote_volume,
-    number_of_trades,
-    taker_buy_base_asset_volume,
-    taker_buy_quote_asset_volume,
-    close_time,
-    interval,
-    first_trade_id,
-    last_trade_id,
-    batch_timestamp,
-    minute_count,
-    minute_index
-FROM rolling
-WHERE minute_count = 60;
+DROP VIEW IF EXISTS binance_spot_kline_rolling_1h;
+DROP VIEW IF EXISTS binance_spot_kline_rolling_5m;
+DROP VIEW IF EXISTS binance_spot_kline_rolling_15m;
+DROP VIEW IF EXISTS binance_swap_kline_rolling_5m;
+DROP VIEW IF EXISTS binance_swap_kline_rolling_15m;
+DROP VIEW IF EXISTS binance_swap_kline_rolling_1h;
 
-CREATE OR REPLACE VIEW binance_spot_kline_rolling_5m AS
-WITH rolling AS (
-    SELECT
-        LAST_VALUE(id) OVER w AS id,
-        inst_id,
-        candle_begin_time,
-        FIRST_VALUE(open) OVER w AS open,
-        MAX(high) OVER w AS high,
-        MIN(low) OVER w AS low,
-        LAST_VALUE(close) OVER w AS close,
-        SUM(volume) OVER w AS volume,
-        SUM(quote_volume) OVER w AS quote_volume,
-        (SUM(number_of_trades) OVER w)::BIGINT AS number_of_trades,
-        SUM(taker_buy_base_asset_volume) OVER w AS taker_buy_base_asset_volume,
-        SUM(taker_buy_quote_asset_volume) OVER w AS taker_buy_quote_asset_volume,
-        LAST_VALUE(close_time) OVER w AS close_time,
-        MAX(interval) OVER w AS interval,
-        FIRST_VALUE(first_trade_id) OVER w AS first_trade_id,
-        LAST_VALUE(last_trade_id) OVER w AS last_trade_id,
-        LAST_VALUE(batch_timestamp) OVER w AS batch_timestamp,
-        COUNT(*) OVER w AS minute_count,
-        EXTRACT(MINUTE FROM candle_begin_time)::INTEGER % 5 AS minute_index
-    FROM binance_spot_kline_history
-    WINDOW w AS (
-        PARTITION BY inst_id
-        ORDER BY candle_begin_time
-        RANGE BETWEEN INTERVAL '4 minutes' PRECEDING AND CURRENT ROW
-    )
-)
-SELECT
-    id,
-    inst_id,
-    candle_begin_time - INTERVAL '4 minutes' AS candle_begin_time,
-    candle_begin_time + INTERVAL '1 minute' AS window_end,
-    open,
-    high,
-    low,
-    close,
-    volume,
-    quote_volume,
-    number_of_trades,
-    taker_buy_base_asset_volume,
-    taker_buy_quote_asset_volume,
-    close_time,
-    interval,
-    first_trade_id,
-    last_trade_id,
-    batch_timestamp,
-    minute_count,
-    minute_index
-FROM rolling
-WHERE minute_count = 5;
+CREATE INDEX IF NOT EXISTS idx_binance_swap_funding_rate_inst_time_id
+ON binance_swap_funding_rate_history (inst_id, funding_time, id DESC)
+INCLUDE (funding_rate);
 
-CREATE OR REPLACE VIEW binance_spot_kline_rolling_15m AS
-WITH rolling AS (
+CREATE OR REPLACE FUNCTION binance_spot_kline_rolling(
+    p_bucket_minutes INTEGER,
+    p_start TIMESTAMPTZ,
+    p_minute_index INTEGER,
+    p_end TIMESTAMPTZ DEFAULT NULL
+)
+RETURNS TABLE (
+    id BIGINT,
+    inst_id BIGINT,
+    candle_begin_time TIMESTAMPTZ,
+    window_end TIMESTAMPTZ,
+    open DOUBLE PRECISION,
+    high DOUBLE PRECISION,
+    low DOUBLE PRECISION,
+    close DOUBLE PRECISION,
+    volume DOUBLE PRECISION,
+    quote_volume DOUBLE PRECISION,
+    number_of_trades BIGINT,
+    taker_buy_base_asset_volume DOUBLE PRECISION,
+    taker_buy_quote_asset_volume DOUBLE PRECISION,
+    close_time BIGINT
+)
+LANGUAGE sql
+STABLE
+AS $$
+WITH bucketed AS (
     SELECT
-        LAST_VALUE(id) OVER w AS id,
-        inst_id,
-        candle_begin_time,
-        FIRST_VALUE(open) OVER w AS open,
-        MAX(high) OVER w AS high,
-        MIN(low) OVER w AS low,
-        LAST_VALUE(close) OVER w AS close,
-        SUM(volume) OVER w AS volume,
-        SUM(quote_volume) OVER w AS quote_volume,
-        (SUM(number_of_trades) OVER w)::BIGINT AS number_of_trades,
-        SUM(taker_buy_base_asset_volume) OVER w AS taker_buy_base_asset_volume,
-        SUM(taker_buy_quote_asset_volume) OVER w AS taker_buy_quote_asset_volume,
-        LAST_VALUE(close_time) OVER w AS close_time,
-        MAX(interval) OVER w AS interval,
-        FIRST_VALUE(first_trade_id) OVER w AS first_trade_id,
-        LAST_VALUE(last_trade_id) OVER w AS last_trade_id,
-        LAST_VALUE(batch_timestamp) OVER w AS batch_timestamp,
-        COUNT(*) OVER w AS minute_count,
-        EXTRACT(MINUTE FROM candle_begin_time)::INTEGER % 15 AS minute_index
-    FROM binance_spot_kline_history
-    WINDOW w AS (
-        PARTITION BY inst_id
-        ORDER BY candle_begin_time
-        RANGE BETWEEN INTERVAL '14 minutes' PRECEDING AND CURRENT ROW
-    )
+        last(k.id, k.candle_begin_time) AS id,
+        k.inst_id,
+        time_bucket(
+            make_interval(mins => p_bucket_minutes),
+            k.candle_begin_time,
+            TIMESTAMPTZ '2000-01-01 00:00:00+00' + make_interval(mins => (p_minute_index + 1) % p_bucket_minutes)
+        ) AS bucket_start,
+        first(k.open, k.candle_begin_time) AS open,
+        MAX(k.high) AS high,
+        MIN(k.low) AS low,
+        last(k.close, k.candle_begin_time) AS close,
+        SUM(k.volume) AS volume,
+        SUM(k.quote_volume) AS quote_volume,
+        SUM(k.number_of_trades)::BIGINT AS number_of_trades,
+        SUM(k.taker_buy_base_asset_volume) AS taker_buy_base_asset_volume,
+        SUM(k.taker_buy_quote_asset_volume) AS taker_buy_quote_asset_volume,
+        MAX(k.close_time) AS close_time
+    FROM binance_spot_kline_history k
+    WHERE k.candle_begin_time > p_start
+      AND k.candle_begin_time < COALESCE(p_end + make_interval(mins => p_bucket_minutes), TIMESTAMPTZ 'infinity')
+    GROUP BY
+        k.inst_id,
+        time_bucket(
+            make_interval(mins => p_bucket_minutes),
+            k.candle_begin_time,
+            TIMESTAMPTZ '2000-01-01 00:00:00+00' + make_interval(mins => (p_minute_index + 1) % p_bucket_minutes)
+        )
+    HAVING COUNT(*) = p_bucket_minutes
 )
 SELECT
-    id,
-    inst_id,
-    candle_begin_time - INTERVAL '14 minutes' AS candle_begin_time,
-    candle_begin_time + INTERVAL '1 minute' AS window_end,
-    open,
-    high,
-    low,
-    close,
-    volume,
-    quote_volume,
-    number_of_trades,
-    taker_buy_base_asset_volume,
-    taker_buy_quote_asset_volume,
-    close_time,
-    interval,
-    first_trade_id,
-    last_trade_id,
-    batch_timestamp,
-    minute_count,
-    minute_index
-FROM rolling
-WHERE minute_count = 15;
+    b.id,
+    b.inst_id,
+    b.bucket_start AS candle_begin_time,
+    b.bucket_start + make_interval(mins => p_bucket_minutes) AS window_end,
+    b.open,
+    b.high,
+    b.low,
+    b.close,
+    b.volume,
+    b.quote_volume,
+    b.number_of_trades,
+    b.taker_buy_base_asset_volume,
+    b.taker_buy_quote_asset_volume,
+    b.close_time
+FROM bucketed b
+WHERE b.bucket_start > p_start
+  AND b.bucket_start < COALESCE(p_end, TIMESTAMPTZ 'infinity');
+$$;
 
-CREATE OR REPLACE VIEW binance_swap_kline_rolling_5m AS
-WITH rolling AS (
+CREATE OR REPLACE FUNCTION binance_swap_kline_rolling(
+    p_bucket_minutes INTEGER,
+    p_start TIMESTAMPTZ,
+    p_minute_index INTEGER,
+    p_end TIMESTAMPTZ DEFAULT NULL
+)
+RETURNS TABLE (
+    id BIGINT,
+    inst_id BIGINT,
+    candle_begin_time TIMESTAMPTZ,
+    window_end TIMESTAMPTZ,
+    open DOUBLE PRECISION,
+    high DOUBLE PRECISION,
+    low DOUBLE PRECISION,
+    close DOUBLE PRECISION,
+    volume DOUBLE PRECISION,
+    quote_volume DOUBLE PRECISION,
+    number_of_trades BIGINT,
+    taker_buy_base_asset_volume DOUBLE PRECISION,
+    taker_buy_quote_asset_volume DOUBLE PRECISION,
+    close_time BIGINT,
+    funding_rate DOUBLE PRECISION
+)
+LANGUAGE sql
+STABLE
+AS $$
+WITH bucketed AS (
     SELECT
-        LAST_VALUE(id) OVER w AS id,
+        last(k.id, k.candle_begin_time) AS id,
+        k.inst_id,
+        time_bucket(
+            make_interval(mins => p_bucket_minutes),
+            k.candle_begin_time,
+            TIMESTAMPTZ '2000-01-01 00:00:00+00' + make_interval(mins => (p_minute_index + 1) % p_bucket_minutes)
+        ) AS bucket_start,
+        first(k.open, k.candle_begin_time) AS open,
+        MAX(k.high) AS high,
+        MIN(k.low) AS low,
+        last(k.close, k.candle_begin_time) AS close,
+        SUM(k.volume) AS volume,
+        SUM(k.quote_volume) AS quote_volume,
+        SUM(k.number_of_trades)::BIGINT AS number_of_trades,
+        SUM(k.taker_buy_base_asset_volume) AS taker_buy_base_asset_volume,
+        SUM(k.taker_buy_quote_asset_volume) AS taker_buy_quote_asset_volume,
+        MAX(k.close_time) AS close_time
+    FROM binance_swap_kline_history k
+    WHERE k.candle_begin_time > p_start
+      AND k.candle_begin_time < COALESCE(p_end + make_interval(mins => p_bucket_minutes), TIMESTAMPTZ 'infinity')
+    GROUP BY
+        k.inst_id,
+        time_bucket(
+            make_interval(mins => p_bucket_minutes),
+            k.candle_begin_time,
+            TIMESTAMPTZ '2000-01-01 00:00:00+00' + make_interval(mins => (p_minute_index + 1) % p_bucket_minutes)
+        )
+    HAVING COUNT(*) = p_bucket_minutes
+),
+latest_funding_rate AS (
+    SELECT DISTINCT ON (inst_id, funding_time)
         inst_id,
-        candle_begin_time,
-        FIRST_VALUE(open) OVER w AS open,
-        MAX(high) OVER w AS high,
-        MIN(low) OVER w AS low,
-        LAST_VALUE(close) OVER w AS close,
-        SUM(volume) OVER w AS volume,
-        SUM(quote_volume) OVER w AS quote_volume,
-        (SUM(number_of_trades) OVER w)::BIGINT AS number_of_trades,
-        SUM(taker_buy_base_asset_volume) OVER w AS taker_buy_base_asset_volume,
-        SUM(taker_buy_quote_asset_volume) OVER w AS taker_buy_quote_asset_volume,
-        LAST_VALUE(close_time) OVER w AS close_time,
-        MAX(interval) OVER w AS interval,
-        FIRST_VALUE(first_trade_id) OVER w AS first_trade_id,
-        LAST_VALUE(last_trade_id) OVER w AS last_trade_id,
-        LAST_VALUE(batch_timestamp) OVER w AS batch_timestamp,
-        COUNT(*) OVER w AS minute_count,
-        EXTRACT(MINUTE FROM candle_begin_time)::INTEGER % 5 AS minute_index
-    FROM binance_swap_kline_history
-    WINDOW w AS (
-        PARTITION BY inst_id
-        ORDER BY candle_begin_time
-        RANGE BETWEEN INTERVAL '4 minutes' PRECEDING AND CURRENT ROW
-    )
+        funding_time,
+        funding_rate
+    FROM binance_swap_funding_rate_history
+    WHERE funding_time > p_start + make_interval(mins => p_bucket_minutes)
+      AND funding_time < COALESCE(p_end + make_interval(mins => p_bucket_minutes), TIMESTAMPTZ 'infinity')
+    ORDER BY inst_id, funding_time, id DESC
 )
 SELECT
-    id,
-    inst_id,
-    candle_begin_time - INTERVAL '4 minutes' AS candle_begin_time,
-    candle_begin_time + INTERVAL '1 minute' AS window_end,
-    open,
-    high,
-    low,
-    close,
-    volume,
-    quote_volume,
-    number_of_trades,
-    taker_buy_base_asset_volume,
-    taker_buy_quote_asset_volume,
-    close_time,
-    interval,
-    first_trade_id,
-    last_trade_id,
-    batch_timestamp,
-    minute_count,
-    minute_index
-FROM rolling
-WHERE minute_count = 5;
-
-CREATE OR REPLACE VIEW binance_swap_kline_rolling_15m AS
-WITH rolling AS (
-    SELECT
-        LAST_VALUE(id) OVER w AS id,
-        inst_id,
-        candle_begin_time,
-        FIRST_VALUE(open) OVER w AS open,
-        MAX(high) OVER w AS high,
-        MIN(low) OVER w AS low,
-        LAST_VALUE(close) OVER w AS close,
-        SUM(volume) OVER w AS volume,
-        SUM(quote_volume) OVER w AS quote_volume,
-        (SUM(number_of_trades) OVER w)::BIGINT AS number_of_trades,
-        SUM(taker_buy_base_asset_volume) OVER w AS taker_buy_base_asset_volume,
-        SUM(taker_buy_quote_asset_volume) OVER w AS taker_buy_quote_asset_volume,
-        LAST_VALUE(close_time) OVER w AS close_time,
-        MAX(interval) OVER w AS interval,
-        FIRST_VALUE(first_trade_id) OVER w AS first_trade_id,
-        LAST_VALUE(last_trade_id) OVER w AS last_trade_id,
-        LAST_VALUE(batch_timestamp) OVER w AS batch_timestamp,
-        COUNT(*) OVER w AS minute_count,
-        EXTRACT(MINUTE FROM candle_begin_time)::INTEGER % 15 AS minute_index
-    FROM binance_swap_kline_history
-    WINDOW w AS (
-        PARTITION BY inst_id
-        ORDER BY candle_begin_time
-        RANGE BETWEEN INTERVAL '14 minutes' PRECEDING AND CURRENT ROW
-    )
-)
-SELECT
-    id,
-    inst_id,
-    candle_begin_time - INTERVAL '14 minutes' AS candle_begin_time,
-    candle_begin_time + INTERVAL '1 minute' AS window_end,
-    open,
-    high,
-    low,
-    close,
-    volume,
-    quote_volume,
-    number_of_trades,
-    taker_buy_base_asset_volume,
-    taker_buy_quote_asset_volume,
-    close_time,
-    interval,
-    first_trade_id,
-    last_trade_id,
-    batch_timestamp,
-    minute_count,
-    minute_index
-FROM rolling
-WHERE minute_count = 15;
-
-CREATE OR REPLACE VIEW binance_swap_kline_rolling_1h AS
-WITH rolling AS (
-    SELECT
-        LAST_VALUE(id) OVER w AS id,
-        inst_id,
-        candle_begin_time,
-        FIRST_VALUE(open) OVER w AS open,
-        MAX(high) OVER w AS high,
-        MIN(low) OVER w AS low,
-        LAST_VALUE(close) OVER w AS close,
-        SUM(volume) OVER w AS volume,
-        SUM(quote_volume) OVER w AS quote_volume,
-        (SUM(number_of_trades) OVER w)::BIGINT AS number_of_trades,
-        SUM(taker_buy_base_asset_volume) OVER w AS taker_buy_base_asset_volume,
-        SUM(taker_buy_quote_asset_volume) OVER w AS taker_buy_quote_asset_volume,
-        LAST_VALUE(close_time) OVER w AS close_time,
-        MAX(interval) OVER w AS interval,
-        FIRST_VALUE(first_trade_id) OVER w AS first_trade_id,
-        LAST_VALUE(last_trade_id) OVER w AS last_trade_id,
-        LAST_VALUE(batch_timestamp) OVER w AS batch_timestamp,
-        COUNT(*) OVER w AS minute_count,
-        EXTRACT(MINUTE FROM candle_begin_time)::INTEGER AS minute_index
-    FROM binance_swap_kline_history
-    WINDOW w AS (
-        PARTITION BY inst_id
-        ORDER BY candle_begin_time
-        RANGE BETWEEN INTERVAL '59 minutes' PRECEDING AND CURRENT ROW
-    )
-)
-SELECT
-    id,
-    inst_id,
-    candle_begin_time - INTERVAL '59 minutes' AS candle_begin_time,
-    candle_begin_time + INTERVAL '1 minute' AS window_end,
-    open,
-    high,
-    low,
-    close,
-    volume,
-    quote_volume,
-    number_of_trades,
-    taker_buy_base_asset_volume,
-    taker_buy_quote_asset_volume,
-    close_time,
-    interval,
-    first_trade_id,
-    last_trade_id,
-    batch_timestamp,
-    minute_count,
-    minute_index
-FROM rolling
-WHERE minute_count = 60;
+    b.id,
+    b.inst_id,
+    b.bucket_start AS candle_begin_time,
+    b.bucket_start + make_interval(mins => p_bucket_minutes) AS window_end,
+    b.open,
+    b.high,
+    b.low,
+    b.close,
+    b.volume,
+    b.quote_volume,
+    b.number_of_trades,
+    b.taker_buy_base_asset_volume,
+    b.taker_buy_quote_asset_volume,
+    b.close_time,
+    f.funding_rate
+FROM bucketed b
+LEFT JOIN latest_funding_rate f
+    ON f.inst_id = b.inst_id
+    AND f.funding_time = b.bucket_start + make_interval(mins => p_bucket_minutes)
+WHERE b.bucket_start > p_start
+  AND b.bucket_start < COALESCE(p_end, TIMESTAMPTZ 'infinity');
+$$;

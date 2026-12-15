@@ -437,6 +437,9 @@ CREATE TABLE IF NOT EXISTS binance_swap_funding_rate_history (
     batch_timestamp BIGINT NOT NULL,
     PRIMARY KEY (id)
 );
+CREATE INDEX IF NOT EXISTS idx_binance_swap_funding_rate_inst_time_id
+ON binance_swap_funding_rate_history (inst_id, funding_time, id DESC)
+INCLUDE (funding_rate);
 "#;
 
 pub const CREATE_BINANCE_ORDER_BOOK_SNAPSHOT_TABLE: &str = r#"
@@ -582,5 +585,19 @@ mod tests {
             let column = column.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(market_price_ddl.contains(&column));
         }
+    }
+
+    // 测试目的：验证 Binance Swap 资金费率表已注册且建表语句包含去重覆盖索引。
+    // 准备的数据：读取 ClientsTables::BinanceSwapFundingRate 的表名、注册项及建表 DDL 字符串。
+    // 初始条件、过程与预期输出：表名为 binance_swap_funding_rate_history、位于 ALL_CLIENT_TABLES 中，且 DDL 包含索引 idx_binance_swap_funding_rate_inst_time_id(inst_id, funding_time, id DESC) INCLUDE (funding_rate)。
+    #[test]
+    fn binance_swap_funding_rate_client_table_has_covering_index() {
+        let table = ClientsTables::BinanceSwapFundingRate;
+        let ddl = table.create_table_statement().split_whitespace().collect::<Vec<_>>().join(" ");
+
+        assert_eq!(table.table_name(), "binance_swap_funding_rate_history");
+        assert!(ALL_CLIENT_TABLES.iter().any(|registered| registered.table_name() == table.table_name()));
+        assert!(ddl.contains("CREATE INDEX IF NOT EXISTS idx_binance_swap_funding_rate_inst_time_id"));
+        assert!(ddl.contains("ON binance_swap_funding_rate_history (inst_id, funding_time, id DESC) INCLUDE (funding_rate)"));
     }
 }
