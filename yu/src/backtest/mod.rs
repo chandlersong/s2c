@@ -4,3 +4,4 @@ pub mod core;
 pub mod models;
 pub mod results;
 pub mod selection_strategy;
+pub mod statistic_vault;

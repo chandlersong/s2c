@@ -27,7 +27,10 @@
 //! 所以定义了以下规则。
 //! # 规则
 //! 1. 所有的instrument在内部运算时，皆以inst_id为其唯一的标识。
-//! 2. 所有的功能需要，统一以组件的形式提供。
+//! 2. 所有的功能按照以下逻辑进行规划。
+//!     - 可以通用的功能，放入yu/backtest 模块。且以组件方式提供给具体的使用。
+//!         - 设计时，尽量做到无状态。这样方便以后分布式计算的调用。
+//!     - 那种一条龙式的功能，放入具体的策略实现。比如通过配置文件，直接去进行回测等。
 //! 3. 每个抽象的之间的协议，传递的参数，都以dataframe的形式传递。
 //!     - 尽量列出自己的输出列名。和必须有的输入列名。
 //!
@@ -140,3 +143,24 @@ pub type BatchDataFeed = Box<dyn BatchDataFeedTrait + Send + Sync>;
 pub type ArcBatchDataFeed = Arc<dyn BatchDataFeedTrait + Send + Sync>;
 pub type SequenceDataFeed<Entry> = Box<dyn SequenceDataFeedTrait<Entry = Entry> + Send + Sync>;
 pub type ArcSequenceDataFeed<Entry> = Arc<dyn SequenceDataFeedTrait<Entry = Entry> + Send + Sync>;
+
+///
+/// 统计相关的一个接口。因为其实一个策略的统计，是各种各样的。
+/// 这里初步的想法是，所有的一个策略的统计，应该放在一起。所以设计了这样一个接口。
+///
+/// 而实际应用中，其实这里会有很多统计的实现不同，比如存放到本地文件，活着数据库
+///
+#[async_trait]
+pub trait StatisticVaultTrait {
+    ///
+    /// 保存DataFrame
+    ///
+    async fn log(&self, key: &str, df: &DataFrame) -> Result<(), YuError>;
+
+    ///
+    /// 加载DataFrame用于分析
+    ///
+    async fn load(&self, key: &str) -> Result<Option<DataFrame>, YuError>;
+}
+
+pub type StatisticVault = Arc<dyn StatisticVaultTrait + Send + Sync>;
