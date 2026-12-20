@@ -161,7 +161,7 @@ impl FileStatisticVault {
 
         // 按格式序列化写入 DataFrame；CSV 固定写入表头，Arrow 使用 IPC 文件格式。
         let write_result = match format {
-            FileStatisticVaultFormat::Csv => CsvWriter::new(&mut file).include_header(true).finish(df),
+            FileStatisticVaultFormat::Csv => CsvWriter::new(&mut file).include_header(true).include_bom(true).finish(df),
             FileStatisticVaultFormat::Parquet => ParquetWriter::new(&mut file).finish(df).map(|_| ()),
             FileStatisticVaultFormat::Arrow => IpcWriter::new(&mut file).finish(df),
         };
