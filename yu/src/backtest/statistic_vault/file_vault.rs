@@ -31,6 +31,12 @@ impl FileStatisticVaultFormat {
     }
 }
 
+///
+/// FUTURE:
+/// 1. 加入ttl的逻辑，因为有时候文件会很长。
+///     - 业务没有完全想好，两种情况，第一种，改进的回测，不如调试一个参数，第二种，一群因子的回测。这两种逻辑其实是不同的。
+///     - 不一定要整合在这里。可以在上一层加一个StatisticVaultFactory的逻辑。
+///
 #[derive(Debug, Clone)]
 pub struct FileStatisticVault {
     format: FileStatisticVaultFormat,
