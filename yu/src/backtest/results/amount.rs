@@ -1,4 +1,4 @@
-use crate::backtest::models::BacktestConfig;
+use crate::backtest::models::{BacktestConfig, QuantityRoundingMode};
 use crate::backtest::results::models::{
     AccountSnapshot, BacktestPosition, OrderInfo, OrderReason, PNL, PositionTarget, ReadyPosChg, TickBacktestResult, TimestampPositionTarget,
 };
@@ -15,11 +15,12 @@ use yue::models::Decimal;
 #[cfg_attr(any(test, feature = "mockable"), mockall::automock)]
 pub trait OneTickAmountCalculatorTrait {
     /// 计算一个 instrument 在一个 tick 中的订单成交与已实现盈亏。
-    fn one_instrument_one_tick(
+    /// 若 `instruments` 为 `None`，则回退使用 `BacktestConfig` 中的默认最小下单金额与默认最小数量步长。
+    fn one_instrument_one_tick<'a>(
         &self,
         target: &PositionTarget,
         position: &BacktestPosition,
-        instruments: &BacktestInst,
+        instruments: Option<&'a BacktestInst>,
     ) -> Result<ReadyPosChg, YuError>;
 
     /// 计算一个 account 在一个 tick 中的新持仓、账户快照与订单列表。
@@ -55,13 +56,13 @@ impl AmountCalculator {
 }
 
 impl OneTickAmountCalculatorTrait for AmountCalculator {
-    fn one_instrument_one_tick(
+    fn one_instrument_one_tick<'a>(
         &self,
         target: &PositionTarget,
         position: &BacktestPosition,
-        instruments: &BacktestInst,
+        instruments: Option<&'a BacktestInst>,
     ) -> Result<ReadyPosChg, YuError> {
-        calculate_one_instrument_one_tick(target, position, instruments, self.config.c_rate)
+        calculate_one_instrument_one_tick(target, position, instruments, &self.config)
     }
 
     fn one_tick(
@@ -128,28 +129,59 @@ impl OneTickAmountCalculatorTrait for AmountCalculator {
 /// 当前调用入口已使用 `AmountCalculator` 持有手续费率；本函数仅实现具体计算。
 /// 3. 职责边界（已重构）：本函数仅负责单标的成交与已实现结算（`order_amount`、`trade_price`、`realized_pnl`、`commission`），
 ///    不再计算 `new_position`、`new_entry_price`、`unrealized_pnl`、`funding_fee` 与 `hold_value`（统一由 `calculate_one_account_one_tick` 计算）。
+/// 4. 扩展配置（`BacktestConfig`）：
+///    - 合约不存在（`instruments` 为 `None`）时，回退使用 `config.default_min_trade_size` 与 `config.default_min_trade_quantity`。
+///    - 最小名义金额校验直接使用实际成交价 `trade_price`（无下期成交价时沿用下架强平分支按 `target.close` 平仓）。
+///    - `filter_close_orders_by_min_notional`：控制目标为零的清仓单是否受最小名义金额过滤（下架强平分支始终无条件平仓）。
+///    - `quantity_rounding_mode`：支持对差值做银行家舍入，或先对目标持仓向零截断再减去当前持仓。
+///
+/// # 输入/输出范本
+/// ```text
+/// 输入: target = PositionTarget { position_target: 0.001916, close: 33453, trade_price: Some(33453), next_close: Some(33500) },
+///       position = BacktestPosition { position: 0, entry_price: 0 },
+///       instruments = None,
+///       config = BacktestConfig { c_rate: 0.0006, default_min_trade_size: 5, default_min_trade_quantity: 0.001, quantity_rounding_mode: TargetTruncateToZero, ... }
+/// 输出: Ok(ReadyPosChg { order_info: OrderInfo { order_amount: 0.001, entry_price: 33453, .. }, pnl: PNL { commission: 0.0200718, .. } })
+/// ```
 fn calculate_one_instrument_one_tick(
     target: &PositionTarget,
     position: &BacktestPosition,
-    instruments: &BacktestInst,
-    c_rate: Decimal,
+    instrument: Option<&BacktestInst>,
+    config: &BacktestConfig,
 ) -> Result<ReadyPosChg, YuError> {
-    // 获取 instrument 的数量精度和最小名义金额限制。
-    let min_trade_quantity = instruments.min_trade_quantity();
-    let min_trade_size = instruments.min_trade_size();
+    // 合约存在时使用合约自身的数量精度和最小名义金额；合约不存在时回退至 BacktestConfig 默认值。
+    let (min_trade_quantity, min_trade_size) = match instrument {
+        Some(inst) => (inst.min_trade_quantity(), inst.min_trade_size()),
+        None => (config.default_min_trade_quantity, config.default_min_trade_size),
+    };
+    if min_trade_quantity <= Decimal::ZERO {
+        return Err(YuError::DataError(format!(
+            "min_trade_quantity must be positive for inst_id {}, got {min_trade_quantity}",
+            target.inst_id
+        )));
+    }
 
     // 正常情况下按下一根 K 线成交；价格缺失或无效时，沿用引擎规则按当前收盘价强平。
     // 统一确定本次订单数量、成交价和订单原因，避免后续重复判断下架状态。
     let (order_amount, trade_price, order_reason) = match (target.trade_price, target.next_close) {
         (Some(trade_price), Some(next_close)) if trade_price > Decimal::ZERO && next_close > Decimal::ZERO => {
-            // position_target 是目标数量，订单是目标数量减去当前持仓。
-            let raw_order_amount = target.position_target - position.position;
-            // 将订单数量就近舍入到 instrument 允许的数量档位。
-            let rounded_order = (raw_order_amount / min_trade_quantity)
-                .round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointNearestEven)
-                * min_trade_quantity;
-            // 非零目标订单低于最小名义金额时跳过；目标为零时仍允许平仓。
-            let order_amount = if rounded_order.abs() * target.close < min_trade_size && !target.position_target.is_zero() {
+            // 按配置的离散化策略计算对齐 min_trade_quantity 档位的下单数量。
+            let rounded_order = match config.quantity_rounding_mode {
+                QuantityRoundingMode::DeltaNearestEven => {
+                    let raw_order_amount = target.position_target - position.position;
+                    (raw_order_amount / min_trade_quantity).round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointNearestEven)
+                        * min_trade_quantity
+                }
+                QuantityRoundingMode::TargetTruncateToZero => {
+                    let discretized_target = (target.position_target / min_trade_quantity)
+                        .round_dp_with_strategy(0, rust_decimal::RoundingStrategy::ToZero)
+                        * min_trade_quantity;
+                    discretized_target - position.position
+                }
+            };
+            // 使用实际成交价 trade_price 与清仓豁免开关过滤低于最小名义金额的订单。
+            let should_check_min_notional = config.filter_close_orders_by_min_notional || !target.position_target.is_zero();
+            let order_amount = if should_check_min_notional && rounded_order.abs() * trade_price < min_trade_size {
                 Decimal::ZERO
             } else {
                 rounded_order
@@ -161,7 +193,7 @@ fn calculate_one_instrument_one_tick(
 
     // 按实际成交价计算订单金额与手续费，并保存交易前仓位用于计算平仓盈亏。
     let order_value = order_amount.abs() * trade_price;
-    let commission = order_value * c_rate;
+    let commission = order_value * config.c_rate;
     let current_position = position.position;
 
     // 只有反向订单会平掉已有仓位；开仓和同向加仓不产生已实现仓位。
@@ -336,11 +368,9 @@ fn calculate_one_tick(
 
     // 遍历本 tick 目标仓位：先计算成交与已实现结算，再更新持仓并计算盯市指标。
     for target in &targets.value {
-        let instrument = instruments
-            .get(&target.inst_id)
-            .ok_or_else(|| YuError::DataError(format!("instrument {} not found", target.inst_id)))?;
+        let instrument = instruments.get(&target.inst_id);
         let position = account.positions.get(&target.inst_id).unwrap_or(&default_position);
-        let ready = calculate_one_instrument_one_tick(target, position, instrument, config.c_rate)?;
+        let ready = calculate_one_instrument_one_tick(target, position, instrument, config)?;
 
         // 更新持仓状态并在唯一一处计算资金费、未实现盈亏与持仓价值。
         let order_amount = ready.order_info.order_amount;
@@ -377,7 +407,9 @@ fn calculate_one_tick(
 
         let trade_value = order_amount.abs() * trade_price;
         total_trade_value += trade_value;
-        order_infos.push(ready.order_info);
+        if !order_amount.is_zero() {
+            order_infos.push(ready.order_info);
+        }
     }
 
     // 根据本 tick 的已实现盈亏、资金费与手续费更新钱包余额、保证金余额及风险指标。
@@ -523,7 +555,7 @@ mod tests {
         let instrument = instrument(Decimal::from(5), dec!(0.1));
 
         let result = AmountCalculator::new(backtest_config(dec!(0.001)))
-            .one_instrument_one_tick(&target, &position, &instrument)
+            .one_instrument_one_tick(&target, &position, Some(&instrument))
             .unwrap();
 
         assert_eq!(result.order_info.order_amount, Decimal::from(10));
@@ -552,7 +584,7 @@ mod tests {
         let instrument = instrument(Decimal::from(5), dec!(0.1));
 
         let result = AmountCalculator::new(backtest_config(dec!(0.001)))
-            .one_instrument_one_tick(&target, &position, &instrument)
+            .one_instrument_one_tick(&target, &position, Some(&instrument))
             .unwrap();
 
         assert_eq!(result.order_info.order_amount, Decimal::ONE);
@@ -581,7 +613,7 @@ mod tests {
         let instrument = instrument(Decimal::from(5), dec!(0.1));
 
         let result = AmountCalculator::new(backtest_config(dec!(0.001)))
-            .one_instrument_one_tick(&target, &position, &instrument)
+            .one_instrument_one_tick(&target, &position, Some(&instrument))
             .unwrap();
 
         assert_eq!(result.order_info.order_amount, Decimal::from(-2));
@@ -611,7 +643,7 @@ mod tests {
         let instrument = instrument(Decimal::from(5), dec!(0.001));
 
         let result = AmountCalculator::new(backtest_config(dec!(0.001)))
-            .one_instrument_one_tick(&target, &position, &instrument)
+            .one_instrument_one_tick(&target, &position, Some(&instrument))
             .unwrap();
 
         assert_eq!(result.order_info.order_amount, Decimal::ZERO);
@@ -642,7 +674,7 @@ mod tests {
 
         // 按目标仓位差计算本次反手订单及其已实现盈亏。
         let result = AmountCalculator::new(backtest_config(dec!(0.001)))
-            .one_instrument_one_tick(&target, &position, &instrument)
+            .one_instrument_one_tick(&target, &position, Some(&instrument))
             .unwrap();
 
         assert_eq!(result.order_info.order_amount, Decimal::from(5));
@@ -675,7 +707,7 @@ mod tests {
 
         // 按负目标数量开空并计算成交后的已实现盈亏。
         let result = AmountCalculator::new(backtest_config(dec!(0.001)))
-            .one_instrument_one_tick(&target, &position, &instrument)
+            .one_instrument_one_tick(&target, &position, Some(&instrument))
             .unwrap();
 
         assert_eq!(result.order_info.order_amount, Decimal::from(-3));
@@ -706,7 +738,7 @@ mod tests {
             next_close: Some(Decimal::from(100)),
             funding_fee: None,
         };
-        let down_result = calculator.one_instrument_one_tick(&down_target, &position, &instrument).unwrap();
+        let down_result = calculator.one_instrument_one_tick(&down_target, &position, Some(&instrument)).unwrap();
         assert_eq!(down_result.order_info.order_amount, dec!(1.2));
         assert_eq!(down_result.pnl.commission, dec!(0.12));
 
@@ -719,7 +751,7 @@ mod tests {
             next_close: Some(Decimal::from(100)),
             funding_fee: None,
         };
-        let up_result = calculator.one_instrument_one_tick(&up_target, &position, &instrument).unwrap();
+        let up_result = calculator.one_instrument_one_tick(&up_target, &position, Some(&instrument)).unwrap();
         assert_eq!(up_result.order_info.order_amount, dec!(1.3));
         assert_eq!(up_result.pnl.commission, dec!(0.13));
 
@@ -732,7 +764,7 @@ mod tests {
             next_close: Some(Decimal::from(100)),
             funding_fee: None,
         };
-        let short_result = calculator.one_instrument_one_tick(&short_target, &position, &instrument).unwrap();
+        let short_result = calculator.one_instrument_one_tick(&short_target, &position, Some(&instrument)).unwrap();
         assert_eq!(short_result.order_info.order_amount, dec!(-1.3));
         assert_eq!(short_result.pnl.commission, dec!(0.13));
     }
@@ -767,7 +799,7 @@ mod tests {
                 next_close: Some(Decimal::from(100)),
                 funding_fee: None,
             };
-            let result = calculator.one_instrument_one_tick(&target, &position, &instrument).unwrap();
+            let result = calculator.one_instrument_one_tick(&target, &position, Some(&instrument)).unwrap();
             assert_eq!(result.order_info.order_amount, expected_amount);
         }
     }
@@ -794,7 +826,7 @@ mod tests {
             next_close: Some(Decimal::from(120)),
             funding_fee: None,
         };
-        let close_result = calculator.one_instrument_one_tick(&close_target, &position, &instrument).unwrap();
+        let close_result = calculator.one_instrument_one_tick(&close_target, &position, Some(&instrument)).unwrap();
         assert_eq!(close_result.order_info.order_amount, dec!(-0.02));
         assert_eq!(close_result.order_info.entry_price, Decimal::from(110));
         assert_eq!(close_result.pnl.realized_pnl, dec!(0.2));
@@ -810,10 +842,349 @@ mod tests {
             next_close: Some(Decimal::from(120)),
             funding_fee: None,
         };
-        let partial_result = calculator.one_instrument_one_tick(&partial_target, &position, &instrument).unwrap();
+        let partial_result = calculator.one_instrument_one_tick(&partial_target, &position, Some(&instrument)).unwrap();
         assert_eq!(partial_result.order_info.order_amount, Decimal::ZERO);
         assert_eq!(partial_result.pnl.realized_pnl, Decimal::ZERO);
         assert_eq!(partial_result.pnl.commission, Decimal::ZERO);
+    }
+
+    // 测试目的：验证 xbx 对齐模式主流程（目标向零截断 + 按成交价校验 + 清仓单同样受限）。
+    // 准备数据：空仓起点，合约规则 min_trade_size=5、min_trade_quantity=0.001，目标 0.001916，close=trade_price=33453、next_close=33500、c_rate=0.0006。
+    // 初始条件、过程与预期输出：启用 xbx 对齐配置调用 one_instrument_one_tick，预期目标向零截断为 0.001（而非四舍五入为 0.002），按合约阈值 5 校验通过（33.453 >= 5）后正常下单，手续费为 33.453 * 0.0006。
+    #[test]
+    fn truncates_target_and_filters_by_execution_price_in_xbx_mode() {
+        let target = PositionTarget {
+            inst_id: 7,
+            position_target: dec!(0.001916),
+            close: Decimal::from(33453),
+            trade_price: Some(Decimal::from(33453)),
+            next_close: Some(Decimal::from(33500)),
+            funding_fee: None,
+        };
+        let position = BacktestPosition {
+            position: Decimal::ZERO,
+            entry_price: Decimal::ZERO,
+        };
+        let instrument = instrument(Decimal::from(5), dec!(0.001));
+        let config = BacktestConfig::builder()
+            .c_rate(dec!(0.0006))
+            .min_margin_ratio(dec!(0.01))
+            .filter_close_orders_by_min_notional(true)
+            .quantity_rounding_mode(QuantityRoundingMode::TargetTruncateToZero)
+            .build();
+
+        let result = AmountCalculator::new(config)
+            .one_instrument_one_tick(&target, &position, Some(&instrument))
+            .unwrap();
+
+        assert_eq!(result.order_info.order_amount, dec!(0.001));
+        assert_eq!(result.order_info.entry_price, Decimal::from(33453));
+        assert_eq!(result.pnl.realized_pnl, Decimal::ZERO);
+        assert_eq!(result.pnl.commission, dec!(33.453) * dec!(0.0006));
+    }
+
+    // 测试目的：验证最小下单名义金额固定按实际成交价 trade_price 校验，而非信号收盘价 close（下穿阈值时拦截）。
+    // 准备数据：空仓起点，min_trade_size=5、min_trade_quantity=0.01、c_rate=0.001，目标 0.05，close=100、trade_price=90、next_close=95。
+    // 初始条件、过程与预期输出：按 close 计名义金额为 5 达标，但按 trade_price 计仅 4.5 < 5，预期下单量与手续费均为 0。
+    #[test]
+    fn filters_order_using_trade_price_when_execution_drops_below_min_trade_size() {
+        let target = PositionTarget {
+            inst_id: 7,
+            position_target: dec!(0.05),
+            close: Decimal::from(100),
+            trade_price: Some(Decimal::from(90)),
+            next_close: Some(Decimal::from(95)),
+            funding_fee: None,
+        };
+        let position = BacktestPosition {
+            position: Decimal::ZERO,
+            entry_price: Decimal::ZERO,
+        };
+        let instrument = instrument(Decimal::from(5), dec!(0.01));
+
+        let result = AmountCalculator::new(backtest_config(dec!(0.001)))
+            .one_instrument_one_tick(&target, &position, Some(&instrument))
+            .unwrap();
+
+        assert_eq!(result.order_info.order_amount, Decimal::ZERO);
+        assert_eq!(result.pnl.commission, Decimal::ZERO);
+    }
+
+    // 测试目的：验证最小下单名义金额固定按实际成交价 trade_price 校验，而非信号收盘价 close（上穿阈值时放行）。
+    // 准备数据：空仓起点，min_trade_size=5、min_trade_quantity=0.01、c_rate=0.001，目标 0.05，close=90、trade_price=100、next_close=105。
+    // 初始条件、过程与预期输出：按 close 计名义金额仅 4.5 < 5，但按 trade_price 计为 5 达标，预期下单 0.05、成交价 100、手续费 0.005。
+    #[test]
+    fn allows_order_using_trade_price_when_execution_rises_to_min_trade_size() {
+        let target = PositionTarget {
+            inst_id: 7,
+            position_target: dec!(0.05),
+            close: Decimal::from(90),
+            trade_price: Some(Decimal::from(100)),
+            next_close: Some(Decimal::from(105)),
+            funding_fee: None,
+        };
+        let position = BacktestPosition {
+            position: Decimal::ZERO,
+            entry_price: Decimal::ZERO,
+        };
+        let instrument = instrument(Decimal::from(5), dec!(0.01));
+
+        let result = AmountCalculator::new(backtest_config(dec!(0.001)))
+            .one_instrument_one_tick(&target, &position, Some(&instrument))
+            .unwrap();
+
+        assert_eq!(result.order_info.order_amount, dec!(0.05));
+        assert_eq!(result.order_info.entry_price, Decimal::from(100));
+        assert_eq!(result.pnl.commission, dec!(0.005));
+    }
+
+    // 测试目的：验证开启 filter_close_orders_by_min_notional 后，低于最小名义金额的清仓单（目标为 0）同样被拦截。
+    // 准备数据：持有多仓 0.02@100，min_trade_size=5、min_trade_quantity=0.01、c_rate=0.001，目标 0，close=100、trade_price=110、next_close=120。
+    // 初始条件、过程与预期输出：清仓名义金额 0.02 * 110 = 2.2 < 5，预期下单量、已实现盈亏与手续费均为 0。
+    #[test]
+    fn skips_small_close_order_when_filter_close_orders_enabled() {
+        let target = PositionTarget {
+            inst_id: 7,
+            position_target: Decimal::ZERO,
+            close: Decimal::from(100),
+            trade_price: Some(Decimal::from(110)),
+            next_close: Some(Decimal::from(120)),
+            funding_fee: None,
+        };
+        let position = BacktestPosition {
+            position: dec!(0.02),
+            entry_price: Decimal::from(100),
+        };
+        let instrument = instrument(Decimal::from(5), dec!(0.01));
+        let config = BacktestConfig::builder()
+            .c_rate(dec!(0.001))
+            .min_margin_ratio(dec!(0.01))
+            .filter_close_orders_by_min_notional(true)
+            .build();
+
+        let result = AmountCalculator::new(config)
+            .one_instrument_one_tick(&target, &position, Some(&instrument))
+            .unwrap();
+
+        assert_eq!(result.order_info.order_amount, Decimal::ZERO);
+        assert_eq!(result.pnl.realized_pnl, Decimal::ZERO);
+        assert_eq!(result.pnl.commission, Decimal::ZERO);
+    }
+
+    // 测试目的：验证 TargetTruncateToZero 减仓时先对目标持仓向零截断再减当前持仓（而非先求差再截断）。
+    // 准备数据：持有多仓 3@100，min_trade_size=5、min_trade_quantity=1、c_rate=0.001，目标 1.7，close=trade_price=next_close=100。
+    // 初始条件、过程与预期输出：trunc(1.7) - 3 = -2（区别于 trunc(1.7 - 3) = -1），预期下单量 -2、已实现盈亏 0、手续费 0.2。
+    #[test]
+    fn truncates_target_towards_zero_when_reducing_long_position() {
+        let target = PositionTarget {
+            inst_id: 7,
+            position_target: dec!(1.7),
+            close: Decimal::from(100),
+            trade_price: Some(Decimal::from(100)),
+            next_close: Some(Decimal::from(100)),
+            funding_fee: None,
+        };
+        let position = BacktestPosition {
+            position: Decimal::from(3),
+            entry_price: Decimal::from(100),
+        };
+        let instrument = instrument(Decimal::from(5), Decimal::ONE);
+        let config = BacktestConfig::builder()
+            .c_rate(dec!(0.001))
+            .min_margin_ratio(dec!(0.01))
+            .quantity_rounding_mode(QuantityRoundingMode::TargetTruncateToZero)
+            .build();
+
+        let result = AmountCalculator::new(config)
+            .one_instrument_one_tick(&target, &position, Some(&instrument))
+            .unwrap();
+
+        assert_eq!(result.order_info.order_amount, Decimal::from(-2));
+        assert_eq!(result.pnl.realized_pnl, Decimal::ZERO);
+        assert_eq!(result.pnl.commission, dec!(0.2));
+    }
+
+    // 测试目的：验证 TargetTruncateToZero 在空头负目标下按向零截断处理（而非向下 floor）。
+    // 准备数据：空仓起点，min_trade_size=5、min_trade_quantity=1、c_rate=0.001，目标 -1.9，close=trade_price=next_close=100。
+    // 初始条件、过程与预期输出：trunc(-1.9) = -1（非 floor 的 -2），预期下单量 -1、已实现盈亏 0、手续费 0.1。
+    #[test]
+    fn truncates_short_target_towards_zero_not_floor() {
+        let target = PositionTarget {
+            inst_id: 7,
+            position_target: dec!(-1.9),
+            close: Decimal::from(100),
+            trade_price: Some(Decimal::from(100)),
+            next_close: Some(Decimal::from(100)),
+            funding_fee: None,
+        };
+        let position = BacktestPosition {
+            position: Decimal::ZERO,
+            entry_price: Decimal::ZERO,
+        };
+        let instrument = instrument(Decimal::from(5), Decimal::ONE);
+        let config = BacktestConfig::builder()
+            .c_rate(dec!(0.001))
+            .min_margin_ratio(dec!(0.01))
+            .quantity_rounding_mode(QuantityRoundingMode::TargetTruncateToZero)
+            .build();
+
+        let result = AmountCalculator::new(config)
+            .one_instrument_one_tick(&target, &position, Some(&instrument))
+            .unwrap();
+
+        assert_eq!(result.order_info.order_amount, Decimal::from(-1));
+        assert_eq!(result.pnl.realized_pnl, Decimal::ZERO);
+        assert_eq!(result.pnl.commission, dec!(0.1));
+    }
+
+    // 测试目的：验证开启 filter_close_orders_by_min_notional 后，合约下架强平分支仍无条件平掉小额持仓。
+    // 准备数据：持有多仓 0.02@100，min_trade_size=5、min_trade_quantity=0.01、c_rate=0.001，close=100、trade_price=None、next_close=None。
+    // 初始条件、过程与预期输出：缺失下期行情触发强平，忽略最小下单额限制，预期下单 -0.02、成交价 100、原因 PositionChange、手续费 0.002。
+    #[test]
+    fn force_closes_small_delisted_position_even_when_filter_close_orders_enabled() {
+        let target = PositionTarget {
+            inst_id: 7,
+            position_target: dec!(0.02),
+            close: Decimal::from(100),
+            trade_price: None,
+            next_close: None,
+            funding_fee: None,
+        };
+        let position = BacktestPosition {
+            position: dec!(0.02),
+            entry_price: Decimal::from(100),
+        };
+        let instrument = instrument(Decimal::from(5), dec!(0.01));
+        let config = BacktestConfig::builder()
+            .c_rate(dec!(0.001))
+            .min_margin_ratio(dec!(0.01))
+            .filter_close_orders_by_min_notional(true)
+            .build();
+
+        let result = AmountCalculator::new(config)
+            .one_instrument_one_tick(&target, &position, Some(&instrument))
+            .unwrap();
+
+        assert_eq!(result.order_info.order_amount, dec!(-0.02));
+        assert_eq!(result.order_info.entry_price, Decimal::from(100));
+        assert_eq!(result.order_info.order_reason, OrderReason::PositionChange);
+        assert_eq!(result.pnl.commission, dec!(0.002));
+    }
+
+    // 测试目的：验证合约信息不存在（instruments 为 None）时回退使用 BacktestConfig 的默认 min_trade_size 与 min_trade_quantity。
+    // 准备数据：空仓起点，传入 instruments = None，配置 default_min_trade_size=5、default_min_trade_quantity=0.1、c_rate=0.001，目标 1.24，close=trade_price=next_close=100。
+    // 初始条件、过程与预期输出：按默认数量步长 0.1 就近舍入为 1.2（名义金额 120 >= 默认阈值 5），预期下单量 1.2、手续费 0.12。
+    #[test]
+    fn falls_back_to_config_defaults_when_instrument_is_missing() {
+        let target = PositionTarget {
+            inst_id: 999,
+            position_target: dec!(1.24),
+            close: Decimal::from(100),
+            trade_price: Some(Decimal::from(100)),
+            next_close: Some(Decimal::from(100)),
+            funding_fee: None,
+        };
+        let position = BacktestPosition {
+            position: Decimal::ZERO,
+            entry_price: Decimal::ZERO,
+        };
+        let config = BacktestConfig::builder()
+            .c_rate(dec!(0.001))
+            .min_margin_ratio(dec!(0.01))
+            .default_min_trade_size(Decimal::from(5))
+            .default_min_trade_quantity(dec!(0.1))
+            .build();
+
+        let result = AmountCalculator::new(config).one_instrument_one_tick(&target, &position, None).unwrap();
+
+        assert_eq!(result.order_info.order_amount, dec!(1.2));
+        assert_eq!(result.pnl.commission, dec!(0.12));
+    }
+
+    // 测试目的：验证合约信息不存在时，名义金额低于 BacktestConfig.default_min_trade_size 的订单会被过滤跳过。
+    // 准备数据：空仓起点，传入 instruments = None，配置 default_min_trade_size=5、default_min_trade_quantity=0.01、c_rate=0.001，目标 0.04，close=trade_price=next_close=100。
+    // 初始条件、过程与预期输出：订单名义金额 0.04 * 100 = 4 < 5，预期下单量与手续费均为 0。
+    #[test]
+    fn skips_missing_instrument_order_below_default_min_trade_size() {
+        let target = PositionTarget {
+            inst_id: 999,
+            position_target: dec!(0.04),
+            close: Decimal::from(100),
+            trade_price: Some(Decimal::from(100)),
+            next_close: Some(Decimal::from(100)),
+            funding_fee: None,
+        };
+        let position = BacktestPosition {
+            position: Decimal::ZERO,
+            entry_price: Decimal::ZERO,
+        };
+        let config = BacktestConfig::builder()
+            .c_rate(dec!(0.001))
+            .min_margin_ratio(dec!(0.01))
+            .default_min_trade_size(Decimal::from(5))
+            .default_min_trade_quantity(dec!(0.01))
+            .build();
+
+        let result = AmountCalculator::new(config).one_instrument_one_tick(&target, &position, None).unwrap();
+
+        assert_eq!(result.order_info.order_amount, Decimal::ZERO);
+        assert_eq!(result.pnl.commission, Decimal::ZERO);
+    }
+
+    // 测试目的：验证合约信息不存在且 BacktestConfig.default_min_trade_quantity 为 0 时返回数据错误拦截。
+    // 准备数据：空仓起点，传入 instruments = None，配置 default_min_trade_quantity=0，目标 1，价格均为 100。
+    // 初始条件、过程与预期输出：调用 one_instrument_one_tick 返回 YuError::DataError，提示 min_trade_quantity must be positive。
+    #[test]
+    fn rejects_zero_default_min_trade_quantity_when_instrument_is_missing() {
+        let target = PositionTarget {
+            inst_id: 999,
+            position_target: Decimal::ONE,
+            close: Decimal::from(100),
+            trade_price: Some(Decimal::from(100)),
+            next_close: Some(Decimal::from(100)),
+            funding_fee: None,
+        };
+        let position = BacktestPosition {
+            position: Decimal::ZERO,
+            entry_price: Decimal::ZERO,
+        };
+        let config = BacktestConfig::builder()
+            .c_rate(dec!(0.001))
+            .min_margin_ratio(dec!(0.01))
+            .default_min_trade_quantity(Decimal::ZERO)
+            .build();
+
+        let Err(err) = AmountCalculator::new(config).one_instrument_one_tick(&target, &position, None) else {
+            panic!("expected non-positive min_trade_quantity error");
+        };
+
+        assert!(matches!(err, YuError::DataError(msg) if msg.contains("min_trade_quantity must be positive")));
+    }
+
+    // 测试目的：验证合约存在但其 min_trade_quantity 为负数时返回数据错误拦截。
+    // 准备数据：空仓起点，构造 min_trade_quantity=-0.1 的合约，目标 1，价格均为 100。
+    // 初始条件、过程与预期输出：调用 one_instrument_one_tick 返回 YuError::DataError，提示 min_trade_quantity must be positive。
+    #[test]
+    fn rejects_negative_instrument_min_trade_quantity() {
+        let target = PositionTarget {
+            inst_id: 7,
+            position_target: Decimal::ONE,
+            close: Decimal::from(100),
+            trade_price: Some(Decimal::from(100)),
+            next_close: Some(Decimal::from(100)),
+            funding_fee: None,
+        };
+        let position = BacktestPosition {
+            position: Decimal::ZERO,
+            entry_price: Decimal::ZERO,
+        };
+        let instrument = instrument(Decimal::from(5), dec!(-0.1));
+
+        let Err(err) = AmountCalculator::new(backtest_config(dec!(0.001))).one_instrument_one_tick(&target, &position, Some(&instrument)) else {
+            panic!("expected non-positive min_trade_quantity error");
+        };
+
+        assert!(matches!(err, YuError::DataError(msg) if msg.contains("min_trade_quantity must be positive")));
     }
 
     // 测试目的：验证 AmountCalculator::one_tick 能够汇总单合约成交结果、更新 AccountSnapshot 持仓状态并按 next_close 计算盯市盈亏与资金费。
@@ -1030,7 +1401,7 @@ mod tests {
 
     // 测试目的：验证微小调仓被最小名义金额过滤（未产生订单）时，仍按 next_close 正常更新浮盈、持仓价值与资金费。
     // 准备数据：已有 10@100 多仓，最小下单额 5，目标调整为 10.02（名义差额 2 < 5），下期收盘 120，资金费率 0.005。
-    // 过程与预期输出：order_amount=0、trade_value=0、commission=0、realized_pnl=0，但 funding_fee=-6、unrealized_pnl=200、wallet_balance=9994、margin_balance=10194。
+    // 过程与预期输出：order_infos 为空、trade_value=0、commission=0、realized_pnl=0，但 funding_fee=-6、unrealized_pnl=200、wallet_balance=9994、margin_balance=10194。
     #[test]
     fn holds_position_without_order_and_still_marks_to_market() {
         let mut instruments: HashMap<u64, BacktestInst> = HashMap::new();
@@ -1062,7 +1433,7 @@ mod tests {
             .one_tick(&targets, &account, &instruments)
             .unwrap();
 
-        assert_eq!(result.order_infos[0].order_amount, Decimal::ZERO);
+        assert!(result.order_infos.is_empty());
         assert_eq!(result.account_snapshot.trade_value, Decimal::ZERO);
         assert_eq!(result.account_snapshot.commission, Decimal::ZERO);
         assert_eq!(result.account_snapshot.realized_pnl, Decimal::ZERO);
@@ -1549,5 +1920,49 @@ mod tests {
         assert_eq!(result.account_snapshot.margin_balance, Decimal::from(1000));
         assert_eq!(result.account_snapshot.margin_ratio, Some(dec!(0.1)));
         assert_eq!(result.account_snapshot.positions.len(), 1);
+    }
+
+    // 测试目的：验证 one_tick 在 instruments 映射中缺少目标 inst_id 时不报错，而是回退使用 BacktestConfig 默认值完成结算。
+    // 准备数据：空的 instruments map，配置 c_rate=0.001、min_margin_ratio=0.01、default_min_trade_size=5、default_min_trade_quantity=0.1；初始钱包 10000，目标 inst_id=999、position_target=1.24、close=100、trade_price=100、next_close=110、funding_fee=None。
+    // 初始条件、过程与预期输出：按默认步长 0.1 舍入下单 1.2，手续费 0.12、浮盈 12、wallet_balance=9999.88、margin_balance=10011.88，持仓更新为 1.2@100。
+    #[test]
+    fn one_tick_falls_back_to_config_defaults_when_instrument_missing_from_map() {
+        let instruments: HashMap<u64, BacktestInst> = HashMap::new();
+        let config = BacktestConfig::builder()
+            .c_rate(dec!(0.001))
+            .min_margin_ratio(dec!(0.01))
+            .default_min_trade_size(Decimal::from(5))
+            .default_min_trade_quantity(dec!(0.1))
+            .build();
+        let account = account_snapshot(1000, Decimal::from(10000), HashMap::new());
+        let targets = TimestampPositionTarget {
+            timestamp: 2000,
+            next_timestamp: 3000,
+            leverage: Decimal::ONE,
+            value: vec![PositionTarget {
+                inst_id: 999,
+                position_target: dec!(1.24),
+                close: Decimal::from(100),
+                trade_price: Some(Decimal::from(100)),
+                next_close: Some(Decimal::from(110)),
+                funding_fee: None,
+            }],
+        };
+
+        let result = AmountCalculator::new(config).one_tick(&targets, &account, &instruments).unwrap();
+
+        assert_eq!(result.order_infos.len(), 1);
+        assert_eq!(result.order_infos[0].order_amount, dec!(1.2));
+        assert_eq!(result.account_snapshot.commission, dec!(0.12));
+        assert_eq!(result.account_snapshot.unrealized_pnl, Decimal::from(12));
+        assert_eq!(result.account_snapshot.wallet_balance, dec!(9999.88));
+        assert_eq!(result.account_snapshot.margin_balance, dec!(10011.88));
+        assert_eq!(
+            result.account_snapshot.positions.get(&999),
+            Some(&BacktestPosition {
+                position: dec!(1.2),
+                entry_price: Decimal::from(100),
+            })
+        );
     }
 }
