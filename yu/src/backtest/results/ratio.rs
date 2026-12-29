@@ -562,7 +562,7 @@ impl BatchCalculateReturn {
             tick.leverage = leverage;
 
             // 将暂存的 position_ratio 原地替换为绝对目标数量，并补齐退池清仓标的。
-            let all_trade_usdt = current_account.wallet_balance * leverage;
+            let all_trade_usdt = current_account.margin_balance * leverage;
             for item in &mut tick.value {
                 if item.close <= Decimal::ZERO {
                     return Err(YuError::DataError(format!("close must be positive for inst_id {}", item.inst_id)));
@@ -802,7 +802,7 @@ mod tests {
 
     // 测试目的：验证多空选币轮动业务场景：调仓、退池标的自动补齐清仓、新选入标的开仓，并跳过末尾无下期行情信号。
     // 准备数据：3 小时、3 标的（1001/1002/1003），第 1 期 1001(+0.5)/1002(-0.5)，第 2 期 1001(+0.3)/1003(+0.5) 且 1002 退池。
-    // 初始条件、过程与预期输出：共 3 条快照、5 笔订单；1002 自动以 +50 买平退出，1001 调仓至 27.2@100，1003 开仓 99.9@50。
+    // 初始条件、过程与预期输出：共 3 条快照、5 笔订单；1002 自动以 +50 买平退出，1001 调仓至 28.6@100，1003 开仓 104.9@50。
     #[test]
     fn batch_rotates_long_short_portfolio_and_closes_dropped_positions() {
         let pos = pos_df(&[
@@ -836,8 +836,8 @@ mod tests {
         assert_eq!(res.account_history.len(), 3);
         assert_eq!(res.account_history[1].positions[&1002].position, Decimal::from(-50));
         assert!(!res.account_history[2].positions.contains_key(&1002));
-        assert_eq!(res.account_history[2].positions[&1001].position, dec!(27.2));
-        assert_eq!(res.account_history[2].positions[&1003].position, dec!(99.9));
+        assert_eq!(res.account_history[2].positions[&1001].position, dec!(28.6));
+        assert_eq!(res.account_history[2].positions[&1003].position, dec!(104.9));
         assert_eq!(res.order_infos.len(), 5);
     }
 
