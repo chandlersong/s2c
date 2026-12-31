@@ -45,3 +45,13 @@ mockall = { version = "0.15.0" }
 
 # 网络库
 reqwest = { version = "0.12.23", features = ["json", "rustls-tls"] }
+
+
+# 外部依赖全优化，本地 workspace 成员保持快速增量编译与断点调试能力
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
